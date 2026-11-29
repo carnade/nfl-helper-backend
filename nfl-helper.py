@@ -1140,6 +1140,46 @@ def _schedule_dfs_retry(reason):
         print(f"{datetime.datetime.now()} - Could not queue a DFS salaries retry: {e}")
 
 
+def stored_dff_cookie():
+    """
+    The cookie a local refresh left for us, or None.
+
+    Read per scrape rather than at boot, which is the whole point of it being
+    here: the alternative — the DFF_COOKIE environment variable — can only be
+    changed by editing the service's environment, and Koyeb redeploys on that.
+    A redeploy re-runs initialisation, which means a player fetch, a DFS
+    scrape, an nflverse load and, if the odds cache has gone stale, a refresh
+    that spends credits. Paying for odds to replace a cookie is a bad trade.
+
+    refresh_dff_cookie.py writes the row; see its docstring for the shape.
+
+    Returns None on anything unexpected — a missing row, a store that cannot be
+    reached, a value of the wrong shape — so that the environment variable
+    carries on as before and a broken refresh cannot take the scrape down with
+    it.
+    """
+    try:
+        stored = {}
+        _load_store('dff_cookie', stored)
+        cookie = (stored or {}).get('cookie')
+        if isinstance(cookie, str) and cookie.strip():
+            return {'cookie': cookie.strip(), 'stored_at': stored.get('stored_at')}
+    except Exception as e:
+        print(f"{datetime.datetime.now()} - Could not read the stored DFF cookie "
+              f"({e}); falling back to DFF_COOKIE.")
+    return None
+
+
+def dff_cookie_status():
+    """Where the cookie is coming from, for /admin/dfs-salaries/runs."""
+    stored = stored_dff_cookie()
+    if stored:
+        return {'cookie_source': 'store', 'cookie_stored_at': stored.get('stored_at')}
+    if os.environ.get('DFF_COOKIE', '').strip():
+        return {'cookie_source': 'env', 'cookie_stored_at': None}
+    return {'cookie_source': None, 'cookie_stored_at': None}
+
+
 def _record_dfs_run(outcome, **fields):
     """
     Note how a scrape went, and keep the last few.
@@ -1192,8 +1232,17 @@ def update_dfs_salaries_data():
         return
     
     try:
-        # Initialize DFF scraper
-        scraper = DFFSalariesScraper()
+        # Initialize DFF scraper, with the freshest cookie we have.
+        #
+        # The argument is passed only when there is one to pass, so the common
+        # call stays the no-argument one it has always been. That is not only
+        # tidiness: every stand-in for this class is a zero-argument factory,
+        # and handing it a keyword it does not take turns a scrape into a
+        # TypeError inside the general handler, which reports as an
+        # unexplained failed run.
+        stored = stored_dff_cookie()
+        scraper = (DFFSalariesScraper(cookie=stored['cookie']) if stored
+                   else DFFSalariesScraper())
         
         # Get current date for slate detection
         today = datetime.datetime.now().strftime("%Y-%m-%d")
@@ -3239,7 +3288,10 @@ def admin_dfs_salaries_runs():
         # The summary the page leads with, so it does not have to reduce the
         # list itself and reach a different answer.
         "last_ok": next((r for r in dfs_scrape_runs if r.get('outcome') == 'ok'), None),
-        "cookie_configured": bool(os.environ.get('DFF_COOKIE', '').strip()),
+        **dff_cookie_status(),
+        "cookie_configured": (
+            dff_cookie_status()['cookie_source'] is not None
+        ),
         "cookie_looks_stale": bool(gated) and dfs_scrape_runs[0].get('outcome') == 'gated',
     }), 200
 
