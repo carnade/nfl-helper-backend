@@ -70,7 +70,7 @@ class DFFAccountGate(RuntimeError):
 class DFFSalariesScraper:
     """Scraper for DailyFantasyFuel DraftKings NFL projections and salaries"""
     
-    def __init__(self):
+    def __init__(self, cookie=None):
         self.base_url = "https://www.dailyfantasyfuel.com/nfl/projections/draftkings"
         self.slates_api_url = "https://www.dailyfantasyfuel.com/data/slates/recent/NFL/draftkings"
         self.session = requests.Session()
@@ -90,16 +90,32 @@ class DFFSalariesScraper:
                           'Chrome/131.0.0.0 Safari/537.36'
         })
 
-        # A logged-in session, pasted whole from a browser into DFF_COOKIE.
+        # A logged-in session, either handed in by the caller or found in
+        # DFF_COOKIE.
         #
         # The site's own login is AWS Cognito — OAuth2 redirect, CSRF token and
         # device fingerprinting — which is automatable but brittle, and a login
         # from a datacentre IP is exactly what its risk scoring is looking for.
-        # Sending the cookie keeps the credentials out of this app entirely.
+        # So this process never logs in: refresh_dff_cookie.py does it on a
+        # laptop and leaves the cookie where the scrape can find it, and the
+        # credentials stay off the server entirely.
+        #
+        # The parameter wins over the environment, because the stored cookie is
+        # the fresh one and the environment variable is whatever was pasted in
+        # last. Passing it rather than writing os.environ keeps the override
+        # visible at the call site; there is no environment mutation anywhere
+        # else in this codebase and a hidden one is unfindable later.
         #
         # Taken verbatim rather than one named cookie, because which of them
         # carries the session is DFF's business and may change.
-        cookie = os.environ.get('DFF_COOKIE', '').strip()
+        self.cookie_source = None
+        if cookie and str(cookie).strip():
+            self.cookie_source = 'store'
+        else:
+            cookie = os.environ.get('DFF_COOKIE', '')
+            if cookie.strip():
+                self.cookie_source = 'env'
+        cookie = str(cookie or '').strip()
 
         # Quotes round the whole value are a .env convention — python-dotenv
         # eats them, a hosting panel's environment field does not — and this
@@ -116,7 +132,10 @@ class DFFSalariesScraper:
         self.used_feed_fallback = False
         if cookie:
             self.session.headers['Cookie'] = cookie
-            logger.info("DFF_COOKIE is set; scraping as a logged-in session")
+            logger.info(
+                "Scraping as a logged-in session; cookie came from %s",
+                "the stored refresh" if self.cookie_source == 'store' else "DFF_COOKIE",
+            )
 
             # The session lives in an AWS load-balancer cookie, and the balancer
             # splits it across AWSELBAuthSessionCookie-0, -1 and so on when it
@@ -125,7 +144,7 @@ class DFFSalariesScraper:
             # which is the likeliest way this gets set wrong.
             if 'AWSELBAuthSessionCookie' not in cookie:
                 logger.warning(
-                    "DFF_COOKIE carries no AWSELBAuthSessionCookie — that is the "
+                    "The cookie carries no AWSELBAuthSessionCookie — that is the "
                     "one holding the session, and it comes in numbered parts. "
                     "Copy the whole value, every part of it."
                 )
