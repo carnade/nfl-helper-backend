@@ -27,6 +27,7 @@ from routes_odds import odds_bp
 import nflverse_stats
 from nflverse_stats import refresh_nflverse_data
 import odds_api
+import playoff_tournaments
 
 
 app = Flask(__name__)
@@ -2506,7 +2507,21 @@ def score_multiweek_tinyurls():
     clear_tinyurl_data(delete_finished=False)
 
 def clear_tournament_data():
-    """Clear tournament_data entries for weeks that are older than the current week (keep current week and all future weeks)"""
+    """
+    Remove tournaments that have been played out.
+
+    A single-week tournament goes once its week is behind us. A playoff stays
+    for as long as it has weeks left to play, and for one week after its last so
+    the final standings can still be read — tournament_is_spent() holds that
+    rule, shared with the cap check in make_room_for_a_tournament().
+
+    That distinction is the whole reason this is no longer a one-line week
+    comparison. The old rule deleted anything whose week was behind the league
+    week, which for a four-week playoff meant the first Thursday after its
+    opening week destroyed it, standings and all — and a playoff that fell a
+    week behind because a Wednesday pass had failed was destroyed for exactly
+    the reason it most needed keeping.
+    """
     global tournament_data
     
     try:
@@ -2520,46 +2535,30 @@ def clear_tournament_data():
             return
         
         current_week = int(current_week)
-        
-        # Keep current week and all future weeks, delete only weeks older than current
+
         entries_to_delete = []
-        entries_to_keep = []
-        
         for tour_id, tour in tournament_data.items():
-            tour_week = tour.get('week')
             tour_name = tour.get('name', tour_id)
-            
-            # Convert tour_week to int if it's not None
-            if tour_week is not None:
-                try:
-                    tour_week = int(tour_week)
-                except (ValueError, TypeError):
-                    print(f"{datetime.datetime.now()} - Warning: Tournament '{tour_name}' has invalid week value: {tour_week}. Treating as None.")
-                    tour_week = None
-            
-            # If tournament doesn't have a week field or week is older than current week, mark for deletion
-            if tour_week is None:
-                print(f"{datetime.datetime.now()} - Marking tournament '{tour_name}' for deletion (no week field)")
-                entries_to_delete.append(tour_id)
-            elif tour_week < current_week:
-                print(f"{datetime.datetime.now()} - Marking tournament '{tour_name}' (week {tour_week}) for deletion (older than current week {current_week})")
+            if tournament_is_spent(tour, current_week):
+                print(f"{datetime.datetime.now()} - Marking tournament "
+                      f"'{tour_name}' for deletion (type "
+                      f"{tour.get('type', 'h2h')}, week {tour.get('week')}, "
+                      f"league week {current_week})")
                 entries_to_delete.append(tour_id)
             else:
-                # tour_week >= current_week, so keep it
-                print(f"{datetime.datetime.now()} - Keeping tournament '{tour_name}' (week {tour_week}) (current week: {current_week}, condition: {tour_week} >= {current_week})")
-                entries_to_keep.append((tour_id, tour_week))
-        
-        # Delete tournaments that are older than current week
+                print(f"{datetime.datetime.now()} - Keeping tournament "
+                      f"'{tour_name}' (type {tour.get('type', 'h2h')}, week "
+                      f"{tour.get('week')}, status {tour.get('status', 'n/a')})")
+
         for tour_id in entries_to_delete:
             del tournament_data[tour_id]
         
         # Save the cleaned data to persistent storage (always save, even if nothing was deleted)
         save_tournament_data()
         
-        print(f"{datetime.datetime.now()} - Tournament data cleared: removed {len(entries_to_delete)} tournaments older than week {current_week} (kept {len(tournament_data)} tournaments for week {current_week} and future weeks)")
-        if entries_to_keep:
-            kept_weeks = [week for _, week in entries_to_keep]
-            print(f"{datetime.datetime.now()} - Kept tournaments with weeks: {kept_weeks}")
+        print(f"{datetime.datetime.now()} - Tournament data cleared: removed "
+              f"{len(entries_to_delete)} spent tournament(s) at league week "
+              f"{current_week} (kept {len(tournament_data)})")
     except Exception as e:
         print(f"{datetime.datetime.now()} - Error clearing tournament data: {e}")
         import traceback
@@ -2579,6 +2578,163 @@ scheduler.add_job(
 scheduler.add_job(
     func=clear_tinyurl_data,
     trigger=CronTrigger(day_of_week="thu", hour=9, minute=0)
+)
+
+def playoff_week_points(entry, week):
+    """Each chosen league's scores for one week, as {league_id: {owner: points}}."""
+    points = {}
+    for league in entry.get('leagues') or []:
+        league_id = league['league_id']
+        try:
+            points[league_id] = playoff_tournaments.fetch_team_points(league_id, week)
+        except Exception as e:
+            # One unreachable league must not stop the other three being scored.
+            # The teams in it score zero for the week, which is visible in the
+            # results rather than silent, and the log says which league it was.
+            print(f"{datetime.datetime.now()} - Could not read week {week} points "
+                  f"for league {league_id}: {e}")
+    return points
+
+
+def resolve_one_playoff(entry):
+    """Settle a scheduled playoff's field. Returns a note, or None if it could not."""
+    standings = {}
+    for league in entry.get('leagues') or []:
+        league_id = league['league_id']
+        try:
+            standings[league_id] = playoff_tournaments.fetch_standings(league_id)
+        except Exception as e:
+            print(f"{datetime.datetime.now()} - Could not read standings for "
+                  f"league {league_id}: {e}")
+
+    missing = [lg['league_id'] for lg in entry.get('leagues') or []
+               if lg['league_id'] not in standings]
+    if missing:
+        # Settling a field from some of the leagues would lock in a playoff
+        # missing whole leagues' qualifiers, and there is no undoing that once
+        # a week has been played. Better to stay scheduled and try next pass.
+        print(f"{datetime.datetime.now()} - Not settling '{entry.get('name')}': "
+              f"no standings for {len(missing)} of "
+              f"{len(entry.get('leagues') or [])} league(s)")
+        return None
+
+    try:
+        return playoff_tournaments.resolve_field(entry, standings)
+    except ValueError as e:
+        print(f"{datetime.datetime.now()} - Not settling '{entry.get('name')}': {e}")
+        return None
+
+
+def advance_playoff_tournaments(only_id=None):
+    """
+    Wednesday pass: settle fields that are due, and score weeks that have
+    finished. Deletes nothing.
+
+    Deletion stays with clear_tournament_data on Thursday, the same split the
+    DFS tournaments use — so a results page is still standing on the Wednesday
+    that the week it shows got scored.
+
+    Sleeper's own league week, not get_current_week(): that one holds the
+    previous week from Tuesday to Thursday for the benefit of results pages,
+    and here it would make the week that has just finished look current and
+    leave it unscored for another seven days.
+    """
+    global tournament_data
+
+    try:
+        state = requests.get('https://api.sleeper.app/v1/state/nfl', timeout=10)
+        state.raise_for_status()
+        state = state.json() or {}
+        league_week = int(state.get('week') or 0)
+        season_type = (state.get('season_type') or 'regular').strip().lower()
+    except Exception as e:
+        print(f"{datetime.datetime.now()} - Playoff pass skipped: could not read "
+              f"Sleeper's state: {e}")
+        return []
+
+    if not league_week:
+        print(f"{datetime.datetime.now()} - Playoff pass skipped: Sleeper gave no week")
+        return []
+
+    notes = []
+    for tid, entry in list(tournament_data.items()):
+        if entry.get('type') != 'playoff':
+            continue
+        if only_id is not None and tid != only_id:
+            continue
+
+        try:
+            notes.extend(_advance_one_playoff(entry, league_week, season_type))
+        except Exception as e:
+            # A playoff that throws must not take the others down with it.
+            print(f"{datetime.datetime.now()} - Error advancing playoff "
+                  f"'{entry.get('name')}' ({tid}): {e}")
+            import traceback
+            traceback.print_exc()
+
+    if notes:
+        save_tournament_data()
+        for note in notes:
+            print(f"{datetime.datetime.now()} - {note}")
+    return notes
+
+
+def _advance_one_playoff(entry, league_week, season_type):
+    """Everything one playoff is owed this pass, as a list of log notes."""
+    notes = []
+    end = playoff_tournaments.end_week(entry)
+    if end is None:
+        return notes
+
+    if entry.get('status') == 'scheduled':
+        # `>=` rather than `==`: a pass missed in the start week must still
+        # settle the field rather than leave the playoff scheduled forever.
+        if league_week >= int(entry['start_week']):
+            note = resolve_one_playoff(entry)
+            if note:
+                notes.append(note)
+            else:
+                return notes
+
+    while entry.get('status') == 'running':
+        week = int(entry['week'])
+        if week > end:
+            # Past its last week with nothing left to score. Only reachable from
+            # stored data that was written by hand.
+            entry['status'] = 'finished'
+            break
+        if not _week_has_been_played(week, league_week, season_type, end):
+            break
+        notes.append(playoff_tournaments.score_week(
+            entry, playoff_week_points(entry, week)))
+
+    return notes
+
+
+def _week_has_been_played(week, league_week, season_type, end):
+    """
+    Whether `week` is over, so it can be scored.
+
+    Normally Sleeper having moved past it is the answer. The exception is the
+    last week of the regular season: once the NFL's own postseason begins
+    Sleeper's season_type flips, and relying on the week number alone to keep
+    climbing past 18 would leave a playoff that ends in week 18 holding an
+    unscored final.
+    """
+    if league_week > week:
+        return True
+    return season_type in ('post', 'postseason') and week >= end
+
+
+# Settle playoff fields and score finished playoff weeks, Wednesday 07:00 UTC.
+# An hour after the DFS scoring pass rather than alongside it: there is one
+# scheduler worker, so same-hour jobs queue behind each other. Wednesday is
+# early enough that the week's first kickoff — Thursday night, 01:15 UTC Friday
+# — is still ahead, which matters for the pass that settles a field: it must
+# never pick qualifiers out of a week that has already started.
+scheduler.add_job(
+    func=advance_playoff_tournaments,
+    trigger=CronTrigger(day_of_week="wed", hour=7, minute=0)
 )
 
 # Schedule tournament data clearing every Thursday at 09:00 UTC (10:00 CET / 11:00 CEST) (same as TinyURL)
@@ -6183,6 +6339,79 @@ def check_username_data_in_league(name, username):
     return jsonify(response), 200
 
 
+TOURNAMENT_LIMIT = 10
+
+
+def new_tournament_id():
+    """A fresh tournament id: T, the millisecond clock, and four random digits."""
+    timestamp = int(time.time() * 1000)
+    tournament_id = f"T{timestamp}{random.randint(1000, 9999)}"
+    while tournament_id in tournament_data:
+        tournament_id = f"T{timestamp}{random.randint(1000, 9999)}"
+    return tournament_id
+
+
+def make_room_for_a_tournament():
+    """
+    Drop spent tournaments if we are at the cap. Returns an error, or None.
+
+    Lifted out of create_tournament so the playoff path shares it rather than
+    carrying a second copy, and so the question of what may be dropped has one
+    answer shared with the weekly cleanup.
+    """
+    if len(tournament_data) < TOURNAMENT_LIMIT:
+        return None
+
+    league_week = None
+    try:
+        league_week = int(FantasyDataScraper().get_league_week())
+    except (TypeError, ValueError) as e:
+        print(f"{datetime.datetime.now()} - Could not read the league week while "
+              f"making room for a tournament: {e}")
+
+    if league_week is not None:
+        spent = [tid for tid, tour in tournament_data.items()
+                 if tournament_is_spent(tour, league_week)]
+        for tid in spent:
+            del tournament_data[tid]
+        if spent:
+            print(f"{datetime.datetime.now()} - Cleaned up {len(spent)} spent "
+                  f"tournament(s) to make room (league week {league_week})")
+
+    if len(tournament_data) >= TOURNAMENT_LIMIT:
+        return (f"Maximum of {TOURNAMENT_LIMIT} tournaments reached. Finished "
+                f"ones are cleared Thursday at 09:00 UTC, or delete one.")
+    return None
+
+
+def tournament_is_spent(tour, league_week):
+    """
+    Whether this tournament is over and may be removed.
+
+    A single-week tournament is spent once its week has been played — the rule
+    this has always used. A playoff is not spent while it still has weeks to
+    play, and deliberately not even when it has fallen behind its own schedule:
+    falling behind means a weekly pass was missed, and deleting the playoff is
+    the worst available response to a missed pass. It goes one week after its
+    last, which leaves the final standings readable for a week.
+    """
+    if tour.get('type') == 'playoff':
+        end = playoff_tournaments.end_week(tour)
+        if end is None:
+            # Weeks that cannot be read make a playoff that can never be scored,
+            # so treat it as rubbish rather than as immortal.
+            return True
+        return league_week > end + 1
+
+    week = tour.get('week')
+    if week is None:
+        return True
+    try:
+        return int(week) < league_week
+    except (TypeError, ValueError):
+        return True
+
+
 @app.route('/tournament', methods=['POST'])
 def create_tournament():
     """
@@ -6227,6 +6456,14 @@ def create_tournament():
         name = data.get('name')
         tournament_type = data.get('type')
         
+        # A playoff is a different animal — no single week of its own, and no
+        # field until its start week arrives — so it is dispatched before the
+        # single-week checks rather than being made to satisfy them. It carries
+        # start_week and num_weeks instead of week, and insisting on a `week`
+        # here would be demanding a field with nothing to put in it.
+        if tournament_type == 'playoff':
+            return create_playoff_tournament(data)
+
         if week is None:
             return jsonify({"error": "week is required"}), 400
         if not isinstance(week, int):
@@ -6237,8 +6474,11 @@ def create_tournament():
             return jsonify({"error": "name must be a string"}), 400
         if not tournament_type:
             return jsonify({"error": "type is required"}), 400
+
         if tournament_type not in ['h2h', 'pts']:
-            return jsonify({"error": "type must be either 'h2h' or 'pts'"}), 400
+            return jsonify({
+                "error": "type must be 'h2h', 'pts' or 'playoff'"
+            }), 400
         
         # Validate based on type
         if tournament_type == 'h2h':
@@ -6286,48 +6526,12 @@ def create_tournament():
                     if field not in player:
                         return jsonify({"error": f"players[{i}].{field} is required"}), 400
         
-        # Check max limit (10 tournaments)
-        if len(tournament_data) >= 10:
-            # Clean up old tournaments first (keep current week and all future weeks)
-            scraper = FantasyDataScraper()
-            current_week = scraper.get_current_week()
-            if current_week is not None:
-                current_week = int(current_week)
-                
-                # Delete tournaments older than current week (keep current and future weeks)
-                keys_to_delete = []
-                for tour_id, tour in tournament_data.items():
-                    tour_week = tour.get('week')
-                    if tour_week is not None:
-                        try:
-                            tour_week = int(tour_week)
-                            if tour_week < current_week:
-                                keys_to_delete.append(tour_id)
-                        except (ValueError, TypeError):
-                            # Invalid week, skip
-                            pass
-                
-                for key in keys_to_delete:
-                    del tournament_data[key]
-                
-                if keys_to_delete:
-                    print(f"{datetime.datetime.now()} - Cleaned up {len(keys_to_delete)} old tournaments, keeping week {current_week} and future weeks")
-            
-            # If still at limit after cleanup, return error
-            if len(tournament_data) >= 10:
-                return jsonify({"error": "Maximum of 10 tournaments reached. Old tournaments will be cleared automatically."}), 400
-        
-        # Generate unique tournament ID (format: T + timestamp + random suffix)
-        import time
-        timestamp = int(time.time() * 1000)  # milliseconds
-        random_suffix = random.randint(1000, 9999)
-        tournament_id = f"T{timestamp}{random_suffix}"
-        
-        # Ensure ID is unique (very unlikely but check anyway)
-        while tournament_id in tournament_data:
-            random_suffix = random.randint(1000, 9999)
-            tournament_id = f"T{timestamp}{random_suffix}"
-        
+        full = make_room_for_a_tournament()
+        if full:
+            return jsonify({"error": full}), 400
+
+        tournament_id = new_tournament_id()
+
         # Store the entire body as-is, but add generated ID and created_at
         created_at = datetime.datetime.now().isoformat()
         tournament_entry = data.copy()  # Store body as-is
@@ -6355,6 +6559,43 @@ def create_tournament():
         import traceback
         traceback.print_exc()
         return jsonify({"error": str(e)}), 500
+
+
+def create_playoff_tournament(data):
+    """
+    Create a multi-week playoff across several leagues.
+
+    Reached from create_tournament, so the cap and the id generator are shared.
+    What arrives is a set of rules, not a field: `participants` is empty and
+    `status` is "scheduled" until advance_playoff_tournaments() settles the
+    field in the start week. See playoff_tournaments.py for why that is
+    deferred rather than snapshotted here.
+    """
+    global tournament_data
+
+    entry, error = playoff_tournaments.validate_setup(data)
+    if error:
+        return jsonify({"error": error}), 400
+
+    full = make_room_for_a_tournament()
+    if full:
+        return jsonify({"error": full}), 400
+
+    tournament_id = new_tournament_id()
+    entry['id'] = tournament_id
+    entry['created_at'] = datetime.datetime.now().isoformat()
+
+    tournament_data[tournament_id] = entry
+    save_tournament_data()
+
+    print(f"{datetime.datetime.now()} - Created playoff {tournament_id}: "
+          f"{entry['name']} (weeks {entry['start_week']}-"
+          f"{playoff_tournaments.end_week(entry)}, "
+          f"{entry['qualify']['mode']} top {entry['qualify']['count']} of "
+          f"{len(entry['leagues'])} league(s), field {entry['field_size']}, "
+          f"cuts {entry['advance_counts']})")
+
+    return jsonify(entry), 201
 
 
 @app.route('/tournament/list', methods=['GET'])
@@ -6403,12 +6644,34 @@ def list_tournaments():
                         # Log missing or empty playerid for debugging
                         print(f"{datetime.datetime.now()} - Warning: Tournament {tour_id} player[{i}] has missing or empty playerid: {playerid}")
             
-            tournaments_list.append({
+            elif tournament_type == 'playoff':
+                # The field, not the survivors: "12 entries" should not shrink
+                # as teams are knocked out. How many are left is `alive`.
+                participants_count = (len(tournament.get('participants') or [])
+                                      or tournament.get('field_size') or 0)
+
+            row = {
                 'id': tournament.get('id', tour_id),
                 'name': tournament.get('name'),
                 'week': tournament.get('week'),
-                'participants': participants_count
-            })
+                'participants': participants_count,
+                'type': tournament_type,
+            }
+
+            if tournament_type == 'playoff':
+                row.update({
+                    'status': tournament.get('status'),
+                    'start_week': tournament.get('start_week'),
+                    'num_weeks': tournament.get('num_weeks'),
+                    'end_week': playoff_tournaments.end_week(tournament),
+                    'progress': playoff_tournaments.progress(tournament),
+                    'field_size': tournament.get('field_size'),
+                    'alive': len(playoff_tournaments.alive_participants(tournament)),
+                    'advance_counts': tournament.get('advance_counts'),
+                    'winner': tournament.get('winner'),
+                })
+
+            tournaments_list.append(row)
         
         return jsonify({
             "tournaments": tournaments_list,
@@ -6464,6 +6727,42 @@ def admin_trigger_tournament_cleanup():
         import traceback
         traceback.print_exc()
         return jsonify({"error": str(e)}), 500
+
+
+@app.route('/admin/tournament/<id>/advance', methods=['POST'])
+def admin_advance_playoff(id):
+    """
+    Run the weekly playoff pass for one playoff, now.
+
+    The schedule is Wednesday 07:00 and a four-week playoff therefore takes a
+    month to exercise once. This is how a playoff gets tested, corrected after
+    a failed pass, or pushed along the same evening a week finishes.
+
+    It does only what the scheduled pass would do, so it cannot settle a field
+    before its start week or score a week Sleeper still has in progress.
+    """
+    if id not in tournament_data:
+        return jsonify({"error": f"Tournament '{id}' not found"}), 404
+
+    entry = tournament_data[id]
+    if entry.get('type') != 'playoff':
+        return jsonify({
+            "error": f"Tournament '{id}' is a {entry.get('type', 'single-week')} "
+                     f"tournament; only a playoff advances."
+        }), 400
+
+    notes = advance_playoff_tournaments(only_id=id)
+    return jsonify({
+        "name": entry.get('name'),
+        "status": entry.get('status'),
+        "week": entry.get('week'),
+        "progress": playoff_tournaments.progress(entry),
+        "alive": len(playoff_tournaments.alive_participants(entry)),
+        "winner": entry.get('winner'),
+        # Empty when there was nothing owed — which is the normal answer
+        # mid-week, not a failure.
+        "did": notes,
+    }), 200
 
 
 @app.route('/admin/tournament/<id>', methods=['DELETE'])

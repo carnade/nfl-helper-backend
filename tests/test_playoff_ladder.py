@@ -1,0 +1,565 @@
+"""
+The playoff ladder: who qualifies, who survives each week, and who wins.
+
+All of it driven through playoff_tournaments directly, with no Flask client and
+no network — the state transitions take data that has already been fetched for
+exactly that reason. A four-week playoff takes a month to exercise in
+production, so this is the only place the whole thing gets played out.
+"""
+
+import pytest
+import responses as responses_lib
+
+import playoff_tournaments as pt
+
+
+# ── Building a setup ─────────────────────────────────────────────────────────
+
+def a_setup(**overrides):
+    """A valid three-league, four-week playoff: 12 qualify, cuts 8/4/2."""
+    setup = {
+        'name': 'Big Playoff',
+        'type': 'playoff',
+        'leagues': [
+            {'league_id': 'L1', 'name': 'Alpha'},
+            {'league_id': 'L2', 'name': 'Beta'},
+            {'league_id': 'L3', 'name': 'Gamma'},
+        ],
+        'qualify': {'mode': 'per_league', 'count': 4},
+        'start_week': 15,
+        'num_weeks': 4,
+        'advance_counts': [8, 4, 2],
+    }
+    setup.update(overrides)
+    return setup
+
+
+class TestValidatingTheRules:
+    def test_a_good_setup_comes_back_scheduled_with_no_field(self):
+        entry, error = pt.validate_setup(a_setup())
+        assert error is None
+        # The point of the whole design: created in week 12, nobody is in it yet.
+        assert entry['status'] == 'scheduled'
+        assert entry['participants'] == []
+        assert entry['week'] == 15
+        assert entry['field_size'] == 12
+        assert entry['results'] == {}
+        assert entry['winner'] is None
+
+    def test_the_field_is_per_league_count_times_leagues(self):
+        entry, _ = pt.validate_setup(a_setup())
+        assert entry['field_size'] == 12
+
+    def test_an_overall_field_is_the_count_itself(self):
+        entry, error = pt.validate_setup(a_setup(
+            qualify={'mode': 'overall', 'count': 10}, advance_counts=[8, 4, 2]))
+        assert error is None
+        # Not 30: the count is the whole field, however many leagues feed it.
+        assert entry['field_size'] == 10
+
+    def test_a_name_is_required(self):
+        _, error = pt.validate_setup(a_setup(name='   '))
+        assert error == "name is required"
+
+    def test_leagues_cannot_be_empty(self):
+        _, error = pt.validate_setup(a_setup(leagues=[]))
+        assert "non-empty" in error
+
+    def test_a_league_listed_twice_is_refused(self):
+        # It would qualify that league's teams twice and inflate the field past
+        # what was asked for, which nothing downstream would notice.
+        _, error = pt.validate_setup(a_setup(leagues=[
+            {'league_id': 'L1', 'name': 'Alpha'},
+            {'league_id': 'L1', 'name': 'Alpha again'},
+        ]))
+        assert "more than once" in error
+
+    def test_a_bare_league_id_is_accepted_and_named(self):
+        entry, error = pt.validate_setup(a_setup(
+            leagues=['L1', 'L2', 'L3']))
+        assert error is None
+        assert entry['leagues'][0] == {'league_id': 'L1', 'name': 'League L1'}
+
+    def test_the_qualify_mode_must_be_one_we_know(self):
+        _, error = pt.validate_setup(a_setup(
+            qualify={'mode': 'vibes', 'count': 4}))
+        assert "qualify.mode" in error
+
+    @pytest.mark.parametrize("week", [11, 18, 19, 0])
+    def test_a_start_week_outside_the_window_is_refused(self, week):
+        _, error = pt.validate_setup(a_setup(start_week=week))
+        assert error is not None, f"week {week} was accepted"
+
+    @pytest.mark.parametrize("week", [12, 13, 14, 15, 16, 17])
+    def test_every_offered_start_week_is_accepted(self, week):
+        # num_weeks of 2 fits from every one of them.
+        _, error = pt.validate_setup(a_setup(
+            start_week=week, num_weeks=2, advance_counts=[4]))
+        assert error is None, f"week {week} was refused: {error}"
+
+    def test_a_single_week_playoff_is_not_a_playoff(self):
+        _, error = pt.validate_setup(a_setup(num_weeks=1, advance_counts=[]))
+        assert "at least 2" in error
+
+    def test_it_cannot_run_past_the_last_week_of_the_season(self):
+        # Week 17 plus three weeks reaches week 19, where most leagues have no
+        # scoring at all.
+        _, error = pt.validate_setup(a_setup(
+            start_week=17, num_weeks=3, advance_counts=[8, 4]))
+        assert "week 18 is the last one played" in error
+
+    def test_it_may_run_right_up_to_week_eighteen(self):
+        _, error = pt.validate_setup(a_setup(
+            start_week=15, num_weeks=4, advance_counts=[8, 4, 2]))
+        assert error is None
+
+    def test_there_is_one_cut_per_week_except_the_last(self):
+        # The final week produces a winner rather than survivors.
+        _, error = pt.validate_setup(a_setup(advance_counts=[8, 4]))
+        assert "needs 3 numbers" in error
+
+    def test_a_flat_step_is_a_week_where_nothing_happens(self):
+        _, error = pt.validate_setup(a_setup(advance_counts=[8, 8, 2]))
+        assert "fewer teams than the week before" in error
+
+    def test_a_rising_step_cannot_be_honoured(self):
+        _, error = pt.validate_setup(a_setup(advance_counts=[4, 8, 2]))
+        assert "fewer teams than the week before" in error
+
+    def test_the_first_cut_has_to_cut_the_field(self):
+        # 12 advancing out of a field of 12 is an opening week that eliminates
+        # nobody.
+        _, error = pt.validate_setup(a_setup(advance_counts=[12, 4, 2]))
+        assert "which does not cut the field of 12" in error
+
+    def test_a_final_of_one_is_not_a_final(self):
+        _, error = pt.validate_setup(a_setup(advance_counts=[8, 4, 1]))
+        assert "at least 2 teams for the final" in error
+
+    def test_a_cut_must_be_a_whole_number(self):
+        _, error = pt.validate_setup(a_setup(advance_counts=[8, 'four', 2]))
+        assert "whole number" in error
+
+
+class TestTheSuggestedLadder:
+    """default_advance_counts only has to produce something valid to start from."""
+
+    @pytest.mark.parametrize("size,weeks", [
+        (12, 4), (12, 2), (8, 3), (16, 5), (6, 3), (4, 2), (24, 4), (10, 4),
+    ])
+    def test_every_suggestion_descends_and_ends_above_one(self, size, weeks):
+        counts = pt.default_advance_counts(size, weeks)
+        assert len(counts) == weeks - 1
+        assert counts[-1] >= pt.MIN_FINALISTS
+        for earlier, later in zip(counts, counts[1:]):
+            assert earlier > later, counts
+
+    def test_the_suggestion_for_the_default_shape_validates(self):
+        counts = pt.default_advance_counts(12, 4)
+        _, error = pt.validate_setup(a_setup(advance_counts=counts))
+        assert error is None, f"{counts} was refused: {error}"
+
+
+# ── Ranking ──────────────────────────────────────────────────────────────────
+
+class TestRankingAWeek:
+    def test_best_first_with_ranks_stamped_on(self):
+        ranked = pt.rank_rows([
+            {'playerid': 'a', 'points': 101.4, 'seed': 3},
+            {'playerid': 'b', 'points': 142.6, 'seed': 1},
+            {'playerid': 'c', 'points': 118.8, 'seed': 2},
+        ])
+        assert [r['playerid'] for r in ranked] == ['b', 'c', 'a']
+        assert [r['rank'] for r in ranked] == [1, 2, 3]
+
+    def test_a_tie_is_broken_by_how_the_teams_qualified(self):
+        # Points first, then the season that got them here. Without a second key
+        # the cut would fall wherever the dict happened to iterate.
+        ranked = pt.rank_rows([
+            {'playerid': 'a', 'points': 120.0, 'qualifying_points': 1301.2, 'seed': 5},
+            {'playerid': 'b', 'points': 120.0, 'qualifying_points': 1422.8, 'seed': 2},
+        ])
+        assert [r['playerid'] for r in ranked] == ['b', 'a']
+
+    def test_a_tie_on_both_falls_to_the_seed(self):
+        ranked = pt.rank_rows([
+            {'playerid': 'a', 'points': 120.0, 'qualifying_points': 1300.0, 'seed': 7},
+            {'playerid': 'b', 'points': 120.0, 'qualifying_points': 1300.0, 'seed': 3},
+        ])
+        assert [r['playerid'] for r in ranked] == ['b', 'a']
+
+    def test_tied_rows_are_marked_so_the_page_can_say_so(self):
+        ranked = pt.rank_rows([
+            {'playerid': 'a', 'points': 120.0, 'seed': 1},
+            {'playerid': 'b', 'points': 120.0, 'seed': 2},
+            {'playerid': 'c', 'points': 99.0, 'seed': 3},
+        ])
+        by_id = {r['playerid']: r for r in ranked}
+        assert by_id['a']['tied'] is True
+        assert by_id['b']['tied'] is True
+        assert by_id['c']['tied'] is False
+
+    def test_a_missing_score_is_last_rather_than_an_error(self):
+        ranked = pt.rank_rows([
+            {'playerid': 'a', 'points': None, 'seed': 1},
+            {'playerid': 'b', 'points': 12.0, 'seed': 2},
+        ])
+        assert [r['playerid'] for r in ranked] == ['b', 'a']
+
+
+# ── Settling the field ───────────────────────────────────────────────────────
+
+def standings(league_id, name, teams):
+    """Teams as (owner_id, display_name, season_points), best first."""
+    return {
+        'league_id': league_id,
+        'name': name,
+        'teams': [{'owner_id': o, 'display_name': n, 'roster_id': i + 1,
+                   'points': p}
+                  for i, (o, n, p) in enumerate(teams)],
+    }
+
+
+THREE_LEAGUES = {
+    'L1': standings('L1', 'Alpha', [
+        ('a1', 'anna', 1500.0), ('a2', 'bjorn', 1400.0),
+        ('a3', 'carl', 1300.0), ('a4', 'dina', 1200.0),
+        ('a5', 'erik', 1100.0),
+    ]),
+    'L2': standings('L2', 'Beta', [
+        ('b1', 'frida', 1450.0), ('b2', 'gustav', 1350.0),
+        ('b3', 'hanna', 1250.0), ('b4', 'ivar', 1150.0),
+        ('b5', 'johan', 1050.0),
+    ]),
+    'L3': standings('L3', 'Gamma', [
+        ('c1', 'karin', 1425.0), ('c2', 'lars', 1325.0),
+        ('c3', 'maja', 1225.0), ('c4', 'nils', 1125.0),
+        ('c5', 'olga', 1025.0),
+    ]),
+}
+
+
+class TestSettlingTheField:
+    def test_per_league_takes_the_top_of_every_league(self):
+        entry, _ = pt.validate_setup(a_setup())
+        note = pt.resolve_field(entry, THREE_LEAGUES)
+
+        assert entry['status'] == 'running'
+        assert len(entry['participants']) == 12
+        assert '12' in note
+
+        # Four from each, and the fifth-placed team of each is out.
+        names = {p['playername'] for p in entry['participants']}
+        assert 'anna' in names and 'dina' in names
+        assert 'erik' not in names and 'johan' not in names and 'olga' not in names
+
+    def test_a_per_league_row_records_its_rank_in_its_own_league(self):
+        entry, _ = pt.validate_setup(a_setup())
+        pt.resolve_field(entry, THREE_LEAGUES)
+        by_name = {p['playername']: p for p in entry['participants']}
+
+        # dina was fourth in Alpha; nils was fourth in Gamma. Both read "4".
+        assert by_name['dina']['leagie_position'] == '4'
+        assert by_name['nils']['leagie_position'] == '4'
+        assert by_name['anna']['leagie_position'] == '1'
+        assert by_name['dina']['league_name'] == 'Alpha'
+
+    def test_overall_pools_the_leagues_and_may_take_four_from_one(self):
+        entry, _ = pt.validate_setup(a_setup(
+            qualify={'mode': 'overall', 'count': 5}, advance_counts=[4, 3, 2]))
+        pt.resolve_field(entry, THREE_LEAGUES)
+
+        # The five best season totals anywhere: 1500, 1450, 1425, 1400, 1350.
+        assert [p['playername'] for p in entry['participants']] == [
+            'anna', 'frida', 'karin', 'bjorn', 'gustav']
+        assert [p['leagie_position'] for p in entry['participants']] == [
+            '1', '2', '3', '4', '5']
+
+    def test_seeds_run_one_to_n_across_the_whole_field(self):
+        entry, _ = pt.validate_setup(a_setup())
+        pt.resolve_field(entry, THREE_LEAGUES)
+
+        seeds = sorted(p['seed'] for p in entry['participants'])
+        assert seeds == list(range(1, 13))
+        # Seeded on season points across every league, so Alpha's winner is top
+        # seed even though Beta's winner leads its own league too.
+        top = next(p for p in entry['participants'] if p['seed'] == 1)
+        assert top['playername'] == 'anna'
+
+    def test_everyone_starts_alive(self):
+        entry, _ = pt.validate_setup(a_setup())
+        pt.resolve_field(entry, THREE_LEAGUES)
+        assert len(pt.alive_participants(entry)) == 12
+        assert all(p['eliminated_week'] is None
+                   for p in entry['participants'])
+
+    def test_a_league_too_small_to_fill_its_places_gives_what_it_has(self):
+        small = dict(THREE_LEAGUES)
+        small['L3'] = standings('L3', 'Gamma', [('c1', 'karin', 1425.0)])
+        entry, _ = pt.validate_setup(a_setup())
+        pt.resolve_field(entry, small)
+        # Nine, not twelve — and the playoff runs rather than refusing to start.
+        assert len(entry['participants']) == 9
+        assert entry['status'] == 'running'
+
+    def test_no_standings_at_all_leaves_it_scheduled_to_retry(self):
+        entry, _ = pt.validate_setup(a_setup())
+        with pytest.raises(ValueError):
+            pt.resolve_field(entry, {})
+        # The important half: it did not start empty.
+        assert entry['status'] == 'scheduled'
+        assert entry['participants'] == []
+
+    def test_the_qualifying_total_is_kept_for_the_tiebreak(self):
+        entry, _ = pt.validate_setup(a_setup())
+        pt.resolve_field(entry, THREE_LEAGUES)
+        by_name = {p['playername']: p for p in entry['participants']}
+        assert by_name['anna']['qualifying_points'] == 1500.0
+
+
+# ── Playing the weeks ────────────────────────────────────────────────────────
+
+def running_playoff(**overrides):
+    entry, error = pt.validate_setup(a_setup(**overrides))
+    assert error is None, error
+    pt.resolve_field(entry, THREE_LEAGUES)
+    return entry
+
+
+def scores(entry, **by_name):
+    """Build points_by_league from {playername: points}."""
+    out = {}
+    for participant in pt.alive_participants(entry):
+        out.setdefault(participant['league'], {})[participant['playerid']] = \
+            by_name.get(participant['playername'], 0.0)
+    return out
+
+
+DESCENDING = ['anna', 'bjorn', 'carl', 'dina', 'frida', 'gustav', 'hanna',
+              'ivar', 'karin', 'lars', 'maja', 'nils']
+
+
+def descending_scores(entry, names=None):
+    """Give the named teams 200, 199, 198 … so the order is unambiguous."""
+    names = names or [p['playername'] for p in pt.alive_participants(entry)]
+    ordered = [n for n in DESCENDING if n in names]
+    return scores(entry, **{n: 200.0 - i for i, n in enumerate(ordered)})
+
+
+class TestPlayingAWeek:
+    def test_the_cut_keeps_exactly_what_was_asked_for(self):
+        entry = running_playoff()
+        pt.score_week(entry, descending_scores(entry))
+        assert len(pt.alive_participants(entry)) == 8
+
+    def test_the_losers_are_stamped_with_the_week_they_went_out(self):
+        entry = running_playoff()
+        pt.score_week(entry, descending_scores(entry))
+        out = [p for p in entry['participants'] if p['eliminated_week'] == 15]
+        assert len(out) == 4
+        assert {p['playername'] for p in out} == {'lars', 'maja', 'nils', 'karin'}
+
+    def test_the_week_moves_on(self):
+        entry = running_playoff()
+        pt.score_week(entry, descending_scores(entry))
+        assert entry['week'] == 16
+        assert entry['status'] == 'running'
+
+    def test_the_week_is_recorded_whole_for_the_results_page(self):
+        entry = running_playoff()
+        pt.score_week(entry, descending_scores(entry))
+
+        week = entry['results']['15']
+        assert len(week) == 12, "everyone who played is in the record"
+        assert week[0]['playername'] == 'anna'
+        assert week[0]['rank'] == 1
+        assert week[0]['advanced'] is True
+        assert week[-1]['advanced'] is False
+        # Enough to render a row without going back to the participants list.
+        assert week[0]['league_name'] == 'Alpha'
+
+    def test_this_week_decides_it_and_not_the_running_total(self):
+        # The rule the user chose. anna wins week 15 by a mile and then scores
+        # nothing in week 16 — her week-15 points buy her no insurance.
+        entry = running_playoff(num_weeks=2, advance_counts=[4])
+        pt.score_week(entry, scores(
+            entry, anna=300.0, bjorn=100.0, carl=99.0, dina=98.0, frida=97.0))
+        assert 'anna' in {p['playername'] for p in pt.alive_participants(entry)}
+
+        entry['advance_counts'] = [4]
+        pt.score_week(entry, scores(
+            entry, anna=0.0, bjorn=50.0, carl=49.0, dina=48.0))
+        # A 300-point week 15 did not save her.
+        assert entry['winner']['playername'] == 'bjorn'
+
+    def test_a_league_that_could_not_be_read_scores_zero(self):
+        # Dropping its teams would quietly shrink the field and leave them in
+        # the playoff without ever having survived a week.
+        entry = running_playoff()
+        points = descending_scores(entry)
+        del points['L3']
+
+        pt.score_week(entry, points)
+        week = entry['results']['15']
+        gamma = [r for r in week if r['league'] == 'L3']
+        assert len(gamma) == 4, "all four are still in the record"
+        assert all(r['points'] == 0.0 for r in gamma)
+        assert all(r['advanced'] is False for r in gamma)
+
+    def test_everyone_scoring_nothing_still_makes_a_cut(self):
+        # A pass that ran before any game was played would do this. It must not
+        # advance the whole field.
+        entry = running_playoff()
+        pt.score_week(entry, scores(entry))
+        assert len(pt.alive_participants(entry)) == 8
+
+
+class TestTheFinalWeek:
+    def test_the_last_week_crowns_a_winner_and_ends_it(self):
+        entry = running_playoff(num_weeks=2, advance_counts=[4])
+        pt.score_week(entry, descending_scores(entry))        # week 15
+        pt.score_week(entry, descending_scores(entry))        # week 16, the final
+
+        assert entry['status'] == 'finished'
+        assert entry['winner']['playername'] == 'anna'
+        assert pt.has_finished(entry) is True
+
+    def test_the_finalists_are_not_eliminated_they_simply_finished(self):
+        entry = running_playoff(num_weeks=2, advance_counts=[4])
+        pt.score_week(entry, descending_scores(entry))
+        pt.score_week(entry, descending_scores(entry))
+
+        finalists = [p for p in entry['participants']
+                     if p['eliminated_week'] is None]
+        assert len(finalists) == 4
+        assert all(r['advanced'] is False for r in entry['results']['16'])
+
+    def test_a_whole_four_week_ladder_plays_out(self):
+        entry = running_playoff()
+        for expected_alive in (8, 4, 2):
+            pt.score_week(entry, descending_scores(entry))
+            assert len(pt.alive_participants(entry)) == expected_alive
+            assert entry['status'] == 'running'
+
+        pt.score_week(entry, descending_scores(entry))
+        assert entry['status'] == 'finished'
+        assert entry['winner']['playername'] == 'anna'
+        assert sorted(entry['results']) == ['15', '16', '17', '18']
+        assert entry['week'] == 19, "one past the end, for the grace week"
+
+    def test_progress_reads_as_x_of_y_and_never_overruns(self):
+        entry = running_playoff()
+        assert pt.progress(entry) == {'week': 1, 'num_weeks': 4}
+        pt.score_week(entry, descending_scores(entry))
+        assert pt.progress(entry) == {'week': 2, 'num_weeks': 4}
+        for _ in range(3):
+            pt.score_week(entry, descending_scores(entry))
+        # Week 19 of a playoff that ends in 18 still reads 4 of 4.
+        assert pt.progress(entry) == {'week': 4, 'num_weeks': 4}
+
+
+class TestWhichWeekIsCut:
+    def test_the_cut_belongs_to_the_week_being_scored(self):
+        # Indexed off the start week rather than counted, so a playoff resumed
+        # after a missed pass applies the right week's cut.
+        entry = running_playoff()
+        entry['week'] = 17
+        # Week 17 is the third week: its cut is advance_counts[2], which is 2.
+        pt.score_week(entry, descending_scores(entry))
+        assert len(pt.alive_participants(entry)) == 2
+
+    def test_a_week_past_the_counts_is_the_final(self):
+        entry = running_playoff()
+        entry['week'] = 18
+        pt.score_week(entry, descending_scores(entry))
+        assert entry['status'] == 'finished'
+
+
+# ── The two network calls ────────────────────────────────────────────────────
+
+SLEEPER = 'https://api.sleeper.app/v1'
+
+
+class TestReadingStandings:
+    @responses_lib.activate
+    def test_the_decimal_half_of_a_score_is_not_thrown_away(self):
+        # Sleeper splits 741.50 into fpts 741 and fpts_decimal 50. Reading only
+        # the first truncates every team to a whole number, which for a cut that
+        # decides who is in a playoff would make two teams a tenth apart equal.
+        responses_lib.add(responses_lib.GET, f"{SLEEPER}/league/L1",
+                          json={'name': 'Alpha'})
+        responses_lib.add(responses_lib.GET, f"{SLEEPER}/league/L1/rosters", json=[
+            {'roster_id': 1, 'owner_id': 'a1',
+             'settings': {'fpts': 741, 'fpts_decimal': 50}},
+            {'roster_id': 2, 'owner_id': 'a2',
+             'settings': {'fpts': 741, 'fpts_decimal': 60}},
+        ])
+        responses_lib.add(responses_lib.GET, f"{SLEEPER}/league/L1/users", json=[
+            {'user_id': 'a1', 'display_name': 'anna'},
+            {'user_id': 'a2', 'display_name': 'bjorn'},
+        ])
+
+        got = pt.fetch_standings('L1')
+        assert got['name'] == 'Alpha'
+        assert [t['points'] for t in got['teams']] == [741.6, 741.5]
+        assert [t['display_name'] for t in got['teams']] == ['bjorn', 'anna']
+
+    @responses_lib.activate
+    def test_an_unowned_roster_cannot_qualify(self):
+        responses_lib.add(responses_lib.GET, f"{SLEEPER}/league/L1",
+                          json={'name': 'Alpha'})
+        responses_lib.add(responses_lib.GET, f"{SLEEPER}/league/L1/rosters", json=[
+            {'roster_id': 1, 'owner_id': 'a1', 'settings': {'fpts': 100}},
+            {'roster_id': 2, 'owner_id': None, 'settings': {'fpts': 900}},
+        ])
+        responses_lib.add(responses_lib.GET, f"{SLEEPER}/league/L1/users",
+                          json=[{'user_id': 'a1', 'display_name': 'anna'}])
+
+        got = pt.fetch_standings('L1')
+        assert [t['owner_id'] for t in got['teams']] == ['a1']
+
+    @responses_lib.activate
+    def test_an_owner_missing_from_the_users_call_still_gets_a_row(self):
+        # The users call returns league members; a roster can outlive one.
+        responses_lib.add(responses_lib.GET, f"{SLEEPER}/league/L1",
+                          json={'name': 'Alpha'})
+        responses_lib.add(responses_lib.GET, f"{SLEEPER}/league/L1/rosters", json=[
+            {'roster_id': 1, 'owner_id': 'ghost', 'settings': {'fpts': 100}},
+        ])
+        responses_lib.add(responses_lib.GET, f"{SLEEPER}/league/L1/users", json=[])
+
+        got = pt.fetch_standings('L1')
+        assert got['teams'][0]['display_name'] == 'ghost'
+
+    @responses_lib.activate
+    def test_a_league_with_no_name_is_still_identifiable(self):
+        responses_lib.add(responses_lib.GET, f"{SLEEPER}/league/L1", json={})
+        responses_lib.add(responses_lib.GET, f"{SLEEPER}/league/L1/rosters", json=[])
+        responses_lib.add(responses_lib.GET, f"{SLEEPER}/league/L1/users", json=[])
+        assert pt.fetch_standings('L1')['name'] == 'League L1'
+
+
+class TestReadingAWeeksPoints:
+    @responses_lib.activate
+    def test_points_come_back_keyed_by_owner(self):
+        # The playoff knows owners, not rosters — the roster id is a per-league
+        # number and two leagues both have a roster 1.
+        responses_lib.add(responses_lib.GET, f"{SLEEPER}/league/L1/rosters", json=[
+            {'roster_id': 1, 'owner_id': 'a1'},
+            {'roster_id': 2, 'owner_id': 'a2'},
+        ])
+        responses_lib.add(
+            responses_lib.GET, f"{SLEEPER}/league/L1/matchups/15", json=[
+                {'roster_id': 1, 'points': 142.64},
+                {'roster_id': 2, 'points': 98.1},
+            ])
+
+        assert pt.fetch_team_points('L1', 15) == {'a1': 142.64, 'a2': 98.1}
+
+    @responses_lib.activate
+    def test_a_missing_score_reads_as_zero_not_as_an_error(self):
+        responses_lib.add(responses_lib.GET, f"{SLEEPER}/league/L1/rosters",
+                          json=[{'roster_id': 1, 'owner_id': 'a1'}])
+        responses_lib.add(responses_lib.GET, f"{SLEEPER}/league/L1/matchups/15",
+                          json=[{'roster_id': 1, 'points': None}])
+        assert pt.fetch_team_points('L1', 15) == {'a1': 0.0}

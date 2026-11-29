@@ -1242,7 +1242,19 @@ paths:
   /tournament:
     post:
       summary: Create a new tournament
-      description: 'Creates a new tournament. Supports two types: "h2h" (head-to-head with games) and "pts" (points-based with players list). Maximum of 10 tournaments at any time. Old tournaments are automatically cleared (keeps current and previous week).'
+      description: >-
+        Creates a new tournament. Three types: "h2h" (head-to-head pairs),
+        "pts" (one points leaderboard) and "playoff" (a multi-week elimination
+        ladder across several leagues). Maximum of 10 at any time; spent ones
+        are cleared automatically each Thursday at 09:00 UTC.
+
+
+        A playoff is created as a set of rules rather than a field. It carries
+        start_week and num_weeks instead of week, and its participants are
+        empty until the scheduled pass settles the field from the standings in
+        its start week — who qualifies depends on games not yet played when the
+        playoff is set up. Each week the top advance_counts[n] scorers of that
+        week survive; the running total decides nothing.
       operationId: createTournament
       tags:
         - Tournament
@@ -1317,6 +1329,66 @@ paths:
                                 type: string
                               playerid:
                                 type: string
+                - type: object
+                  description: 'Multi-week elimination playoff (type: "playoff")'
+                  required: [name, type, leagues, qualify, start_week, num_weeks, advance_counts]
+                  properties:
+                    name:
+                      type: string
+                      maxLength: 60
+                    type:
+                      type: string
+                      enum: [playoff]
+                    leagues:
+                      type: array
+                      minItems: 1
+                      description: >-
+                        The Sleeper leagues feeding the playoff. A league may
+                        not be listed twice. Either bare ids or objects.
+                      items:
+                        type: object
+                        required: [league_id]
+                        properties:
+                          league_id:
+                            type: string
+                          name:
+                            type: string
+                    qualify:
+                      type: object
+                      required: [mode, count]
+                      properties:
+                        mode:
+                          type: string
+                          enum: [per_league, overall]
+                          description: >-
+                            per_league takes the top `count` of every league, so
+                            the field is count x leagues. overall pools every
+                            league and takes the top `count` altogether.
+                        count:
+                          type: integer
+                          minimum: 1
+                    start_week:
+                      type: integer
+                      minimum: 12
+                      maximum: 17
+                      description: The first week played. 15 is the usual choice.
+                    num_weeks:
+                      type: integer
+                      minimum: 2
+                      description: >-
+                        How many weeks it runs. start_week + num_weeks - 1 may
+                        not exceed 18, the last week of the regular season.
+                    advance_counts:
+                      type: array
+                      description: >-
+                        How many teams survive each week, one number per week
+                        except the last (which produces the winner). Must
+                        descend strictly from the field size, and the last must
+                        be at least 2 — a final of one is not a final. For a
+                        field of 12 over 4 weeks: [8, 4, 2].
+                      items:
+                        type: integer
+                        minimum: 1
                 - type: object
                   description: 'Points-based tournament (type: "pts")'
                   required:
@@ -1428,7 +1500,52 @@ paths:
                           description: Week number
                         participants:
                           type: integer
-                          description: Number of unique participants across all games
+                          description: >-
+                            Number of participants. For a playoff this is the
+                            field, which does not shrink as teams are knocked
+                            out — `alive` is what is left of it.
+                        type:
+                          type: string
+                          enum: [h2h, pts, playoff]
+                        status:
+                          type: string
+                          enum: [scheduled, running, finished]
+                          description: Playoff only.
+                        start_week:
+                          type: integer
+                          description: Playoff only.
+                        num_weeks:
+                          type: integer
+                          description: Playoff only.
+                        end_week:
+                          type: integer
+                          description: Playoff only — the last week it plays.
+                        progress:
+                          type: object
+                          description: >-
+                            Playoff only — {week, num_weeks}, 1-based within the
+                            playoff and clamped, so its grace week still reads
+                            as the last week rather than one past it.
+                          properties:
+                            week:
+                              type: integer
+                            num_weeks:
+                              type: integer
+                        field_size:
+                          type: integer
+                          description: Playoff only.
+                        alive:
+                          type: integer
+                          description: Playoff only — teams not yet eliminated.
+                        advance_counts:
+                          type: array
+                          description: Playoff only.
+                          items:
+                            type: integer
+                        winner:
+                          type: object
+                          nullable: true
+                          description: Playoff only — set once the final week is scored.
                   count:
                     type: integer
                     description: Number of tournaments
@@ -1566,10 +1683,79 @@ paths:
         "500":
           description: Server error
 
+  /admin/tournament/{id}/advance:
+    post:
+      summary: Advance a playoff now (Admin)
+      description: >-
+        Runs the weekly playoff pass for one playoff immediately: settles its
+        field if the start week has arrived, and scores every week Sleeper has
+        finished. The schedule is Wednesday 07:00 UTC, so a four-week playoff
+        takes a month to exercise otherwise — this is how one gets tested, or
+        pushed along after a failed pass.
+
+
+        It does only what the scheduled pass would do, so it cannot settle a
+        field before the start week or score a week still in progress. An empty
+        `did` is the normal mid-week answer, not a failure.
+      operationId: adminAdvancePlayoff
+      tags:
+        - Admin
+        - Tournament
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The pass ran
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  name:
+                    type: string
+                  status:
+                    type: string
+                    enum: [scheduled, running, finished]
+                  week:
+                    type: integer
+                  progress:
+                    type: object
+                    properties:
+                      week:
+                        type: integer
+                      num_weeks:
+                        type: integer
+                  alive:
+                    type: integer
+                  winner:
+                    type: object
+                    nullable: true
+                  did:
+                    type: array
+                    description: What the pass did, one line each. Empty if nothing was owed.
+                    items:
+                      type: string
+        "400":
+          description: Not a playoff
+        "403":
+          description: Not an organiser
+        "404":
+          description: Tournament not found
+
   /admin/tournament/cleanup:
     post:
       summary: Manually trigger tournament cleanup (Admin)
-      description: Admin endpoint to manually trigger tournament data cleanup. This runs the same cleanup logic as the scheduled job (runs automatically every Thursday at 09:00 UTC). Removes tournaments with weeks older than the current week, keeping current week and all future weeks.
+      description: >-
+        Admin endpoint to manually trigger tournament data cleanup, the same
+        logic as the scheduled Thursday 09:00 UTC job. Removes single-week
+        tournaments whose week has been played. A playoff is kept for as long as
+        it has weeks left — and kept even when it has fallen behind its own
+        schedule, since that means a weekly pass was missed — and then for one
+        further week so its final standings can still be read.
       operationId: adminTriggerTournamentCleanup
       tags:
         - Admin
