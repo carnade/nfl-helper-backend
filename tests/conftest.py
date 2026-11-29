@@ -50,6 +50,18 @@ def no_shared_writes(monkeypatch, tmp_path):
     monkeypatch.setattr(nfl_helper, "DATA_DIR", tmp_path, raising=False)
 
 
+@pytest.fixture(autouse=True)
+def no_stored_cookie(monkeypatch):
+    """No test reaches Supabase looking for a DFF cookie unless it means to.
+
+    The scrape reads the stored cookie on every run, which is the point of it —
+    but in the suite that turned every call to update_dfs_salaries_data into a
+    live round trip to the database, slowing the run and making it depend on the
+    network. A test that wants the stored path patches this itself.
+    """
+    monkeypatch.setattr(nfl_helper, "stored_dff_cookie", lambda: None, raising=False)
+
+
 @pytest.fixture(scope="session")
 def flask_app():
     nfl_helper.app.config["TESTING"] = True
