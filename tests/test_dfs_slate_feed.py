@@ -221,6 +221,13 @@ class TestAFallbackDoesNotUndoAGoodScrape:
     @pytest.fixture
     def store(self, monkeypatch):
         rows = {"9224_W11_D2026-11-23": dict(self.GOOD_ROW)}
+        # The feed carries week=None, so the scrape falls back to Sleeper's
+        # current week. Left live, that is a network call whose answer changes
+        # every Tuesday: these tests passed only while the real NFL week was
+        # 11, and from week 12 the row was written under a different key and
+        # the week-11 one cleaned up as stale. Pin it.
+        monkeypatch.setattr(nh.FantasyDataScraper, "get_current_week",
+                            lambda self: 11)
         monkeypatch.setattr(nh, "dfs_salaries_data", rows)
         monkeypatch.setattr(nh, "dfs_scrape_runs", [])
         monkeypatch.setattr(nh, "save_dfs_scrape_runs", lambda: None)
