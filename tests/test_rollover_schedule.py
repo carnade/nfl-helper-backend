@@ -223,6 +223,17 @@ class TestSchedule:
             "cron[day_of_week='wed', hour='6', minute='0']",
         ]
 
+    def test_playoffs_are_advanced_wednesday_an_hour_after_the_dfs_pass(self):
+        """One scheduler worker, so two jobs in the same hour queue up.
+
+        Wednesday also has to be early enough that the week's first kickoff is
+        still ahead of it: the pass that settles a playoff's field must never
+        pick its qualifiers out of a week already in progress.
+        """
+        assert triggers_for("advance_playoff_tournaments") == [
+            "cron[day_of_week='wed', hour='7', minute='0']",
+        ]
+
     def test_finished_entries_are_cleared_thursday(self):
         assert triggers_for("clear_tinyurl_data") == ["cron[day_of_week='thu', hour='9', minute='0']"]
         assert triggers_for("clear_tournament_data") == ["cron[day_of_week='thu', hour='9', minute='0']"]
