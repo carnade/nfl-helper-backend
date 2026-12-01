@@ -563,3 +563,116 @@ class TestReadingAWeeksPoints:
         responses_lib.add(responses_lib.GET, f"{SLEEPER}/league/L1/matchups/15",
                           json=[{'roster_id': 1, 'points': None}])
         assert pt.fetch_team_points('L1', 15) == {'a1': 0.0}
+
+
+# ── The same owner, in more than one league ─────────────────────────────────
+
+class TestAnOwnerWithTwoTeams:
+    """
+    One person can own a team in several of the chosen leagues, which is normal
+    when the leagues are all theirs. Two of their teams can both qualify, and
+    they are two entries that must rise and fall separately.
+
+    Found in production: a field of 12 cut to 6 left *8* standing. Two owners
+    each had two teams in it, one of each pair made the top six, and because
+    the survivor set was keyed on the owner id the other team matched it too.
+    """
+
+    # carnade (o1) and Luddfinger (o2) each own a team in two of the three
+    # leagues — the real shape of the field that went wrong.
+    LEAGUES = {
+        'L1': standings('L1', 'BB60-1', [
+            ('skarin', 'skarin', 1500.0), ('o1', 'carnade', 1400.0),
+            ('luddf', 'Luddfinger', 1300.0), ('bjaris', 'bjaris', 1200.0),
+        ]),
+        'L2': standings('L2', 'BB60-2', [
+            ('redhelge', 'Redhelge', 1450.0), ('mrkack', 'MrKack', 1350.0),
+            ('o1', 'carnade', 1250.0), ('afog', 'Afog', 1150.0),
+        ]),
+        'L3': standings('L3', 'BB60-5', [
+            ('mrcff', 'mrcff', 1425.0), ('timber', 'Timbervalley', 1325.0),
+            ('luddf', 'Luddfinger', 1225.0), ('chukwu', 'Chukwuemeka', 1125.0),
+        ]),
+    }
+
+    def field(self):
+        entry, error = pt.validate_setup(a_setup(num_weeks=2, advance_counts=[6]))
+        assert error is None, error
+        pt.resolve_field(entry, self.LEAGUES)
+        return entry
+
+    def test_both_of_an_owners_teams_are_in_the_field(self):
+        entry = self.field()
+        assert len(entry['participants']) == 12
+        # Ten people, twelve teams. That is the field as asked for, not a fault.
+        assert len({p['playerid'] for p in entry['participants']}) == 10
+
+    def test_every_entry_has_its_own_identity(self):
+        entry = self.field()
+        keys = [pt.participant_key(p) for p in entry['participants']]
+        assert len(set(keys)) == 12, "two teams of one owner must not share a key"
+
+    def test_a_cut_of_six_leaves_exactly_six(self):
+        # The production bug, in one assertion.
+        entry = self.field()
+        pt.score_week(entry, descending_scores(
+            entry, [p['playername'] for p in pt.alive_participants(entry)]))
+        assert len(pt.alive_participants(entry)) == 6
+
+    def test_one_team_of_an_owner_can_go_out_while_the_other_stays(self):
+        entry = self.field()
+        # carnade's L1 team scores well, his L2 team badly.
+        points = {}
+        for p in pt.alive_participants(entry):
+            league_points = points.setdefault(p['league'], {})
+            if p['playerid'] == 'o1':
+                league_points[p['playerid']] = 200.0 if p['league'] == 'L1' else 1.0
+            else:
+                league_points[p['playerid']] = 100.0
+
+        pt.score_week(entry, points)
+
+        carnade = {p['league']: p for p in entry['participants']
+                   if p['playerid'] == 'o1'}
+        assert carnade['L1']['eliminated_week'] is None, "the good team survives"
+        assert carnade['L2']['eliminated_week'] == 15, "the bad team goes out"
+
+    def test_the_week_record_scores_each_team_separately(self):
+        entry = self.field()
+        points = {}
+        for p in pt.alive_participants(entry):
+            league_points = points.setdefault(p['league'], {})
+            league_points[p['playerid']] = 200.0 if p['league'] == 'L1' else 50.0
+
+        pt.score_week(entry, points)
+
+        rows = {r['key']: r for r in entry['results']['15']}
+        assert len(rows) == 12, "twelve rows, not ten"
+        assert rows['L1:o1']['points'] == 200.0
+        assert rows['L2:o1']['points'] == 50.0
+
+
+class TestKeyingOlderData:
+    """A playoff stored before keys existed has to keep working."""
+
+    def test_a_key_is_derived_when_none_was_stored(self):
+        assert pt.participant_key({'league': 'L1', 'playerid': 'o1'}) == 'L1:o1'
+
+    def test_a_stored_key_is_used_as_it_stands(self):
+        assert pt.participant_key(
+            {'key': 'given', 'league': 'L1', 'playerid': 'o1'}) == 'given'
+
+    def test_a_cut_is_right_on_a_field_that_has_no_keys(self):
+        # Exactly the shape of the two playoffs already in production.
+        entry, _ = pt.validate_setup(a_setup(num_weeks=2, advance_counts=[6]))
+        pt.resolve_field(entry, TestAnOwnerWithTwoTeams.LEAGUES)
+        for participant in entry['participants']:
+            del participant['key']
+
+        pt.score_week(entry, descending_scores(
+            entry, [p['playername'] for p in pt.alive_participants(entry)]))
+
+        assert len(pt.alive_participants(entry)) == 6
+
+    def test_nothing_at_all_is_no_key(self):
+        assert pt.participant_key(None) is None

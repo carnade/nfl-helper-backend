@@ -483,10 +483,38 @@ def _participant(team, standings, position):
         'league': standings['league_id'],
         'playername': team['display_name'],
         'playerid': team['owner_id'],
+        # League and owner together. Two teams of the same owner, from two
+        # leagues, are two entries and must survive or go out separately.
+        'key': f"{standings['league_id']}:{team['owner_id']}",
         'qualifying_points': team['points'],
         'seed': None,
         'eliminated_week': None,
     }
+
+
+def participant_key(row):
+    """
+    A field entry's identity: its league *and* its owner, never the owner alone.
+
+    `playerid` is a Sleeper owner id, and one person can own a team in several
+    of the chosen leagues — which is normal when the leagues are all one
+    person's. Two of their teams can therefore both qualify, and they are two
+    separate entries that have to rise and fall separately.
+
+    Keyed on playerid alone, a cut let every copy of a surviving owner through:
+    a field of 12 cut to 6 left 8 standing, because two owners each had two
+    teams in it and one of each pair made the top six. The survivor set
+    contained the owner, so the other team matched it too.
+
+    Derived rather than stored-only, so playoffs written before this existed
+    are keyed correctly on their next pass without a migration.
+    """
+    if not isinstance(row, dict):
+        return None
+    stored = row.get('key')
+    if stored:
+        return stored
+    return f"{row.get('league')}:{row.get('playerid')}"
 
 
 def alive_participants(entry):
@@ -513,6 +541,7 @@ def score_week(entry, points_by_league):
     for participant in alive_participants(entry):
         league_points = points_by_league.get(participant['league']) or {}
         rows.append({
+            'key': participant_key(participant),
             'playerid': participant['playerid'],
             'playername': participant['playername'],
             'league': participant['league'],
@@ -530,7 +559,8 @@ def score_week(entry, points_by_league):
         # recorded as a ranking and the top row is the winner.
         for row in ranked:
             row['advanced'] = False
-        entry['winner'] = ({'playerid': ranked[0]['playerid'],
+        entry['winner'] = ({'key': ranked[0].get('key'),
+                            'playerid': ranked[0]['playerid'],
                             'playername': ranked[0]['playername'],
                             'league_name': ranked[0]['league_name'],
                             'points': ranked[0]['points']} if ranked else None)
@@ -539,11 +569,13 @@ def score_week(entry, points_by_league):
                 f"{entry['winner']['playername'] if entry['winner'] else 'nobody'} "
                 f"in week {week}")
     else:
-        surviving = {row['playerid'] for row in ranked[:survivors_wanted]}
+        # By key, not by owner. See participant_key() — this set is what let a
+        # cut of 6 leave 8 teams standing.
+        surviving = {row['key'] for row in ranked[:survivors_wanted]}
         for row in ranked:
-            row['advanced'] = row['playerid'] in surviving
+            row['advanced'] = row['key'] in surviving
         for participant in alive_participants(entry):
-            if participant['playerid'] not in surviving:
+            if participant_key(participant) not in surviving:
                 participant['eliminated_week'] = week
         note = (f"week {week} of '{entry.get('name')}': "
                 f"{len(surviving)} of {len(ranked)} advance")
