@@ -490,6 +490,98 @@ def resolve_field(entry, standings_by_league):
             f"({mode}, top {count})")
 
 
+def bubble_teams(entry, standings_by_league, qualified):
+    """
+    The nearest miss in each league, and how far behind it is.
+
+    "Who is closest to getting in" is the question a provisional field invites,
+    and a list of qualifiers cannot answer it — the team one point outside looks
+    exactly like the team two hundred points outside, which is to say it does
+    not appear at all.
+
+    The threshold depends on the mode, and getting that wrong would make the
+    gaps meaningless:
+
+    - per_league: each league has its own cut, so the gap is to that league's
+      own last qualifier.
+    - overall: there is one cut across the pool, so every league's nearest miss
+      is measured against the same line.
+
+    A league all of whose teams qualified has no nearest miss and is left out
+    rather than given an empty row.
+    """
+    mode = (entry.get('qualify') or {}).get('mode')
+    count = int((entry.get('qualify') or {}).get('count') or 0)
+    qualified_keys = {participant_key(p) for p in qualified}
+
+    overall_cut = None
+    if mode != 'per_league' and qualified:
+        # qualified is sorted best first, so the last one in is the line.
+        overall_cut = _as_float(qualified[-1].get('qualifying_points'))
+
+    bubble = []
+    for league in entry.get('leagues') or []:
+        standings = standings_by_league.get(league['league_id'])
+        if not standings:
+            continue
+        teams = standings['teams']
+
+        if mode == 'per_league':
+            if len(teams) <= count:
+                continue
+            cut = _as_float(teams[count - 1]['points']) if count >= 1 else None
+        else:
+            cut = overall_cut
+        if cut is None:
+            continue
+
+        for position, team in enumerate(teams, start=1):
+            if f"{standings['league_id']}:{team['owner_id']}" in qualified_keys:
+                continue
+            bubble.append({
+                'league': standings['league_id'],
+                'league_name': standings['name'],
+                'leagie_position': str(position),
+                'playername': team['display_name'],
+                'playerid': team['owner_id'],
+                'key': f"{standings['league_id']}:{team['owner_id']}",
+                'qualifying_points': team['points'],
+                'behind': round(cut - _as_float(team['points']), 2),
+            })
+            break
+
+    bubble.sort(key=lambda t: t['behind'])
+    return bubble
+
+
+def field_movement(previous, qualified, since_week):
+    """
+    What changed since the last provisional field: who came in, who fell out.
+
+    Returns None when there is nothing to compare against — on the very first
+    reckoning every team is "in", which says nothing and would read as though
+    twenty teams had just arrived.
+
+    Matched on participant_key, so one owner's two teams move independently:
+    the whole point of a playoff across leagues someone is in is that their
+    BB60-1 side can climb in while their BB60-4 side drops out.
+    """
+    if not previous:
+        return None
+
+    was = {participant_key(t): t for t in previous}
+    now = {participant_key(t): t for t in qualified}
+
+    came_in = [now[key] for key in now if key not in was]
+    fell_out = [was[key] for key in was if key not in now]
+    if not came_in and not fell_out:
+        return {'since_week': since_week, 'in': [], 'out': []}
+
+    came_in.sort(key=lambda t: _as_int(t.get('seed'), 10 ** 6))
+    fell_out.sort(key=lambda t: -_as_float(t.get('qualifying_points')))
+    return {'since_week': since_week, 'in': came_in, 'out': fell_out}
+
+
 def preview_field(entry, standings_by_league, as_of_week=None):
     """
     How the field stands now, for a playoff that has not started.
@@ -508,14 +600,28 @@ def preview_field(entry, standings_by_league, as_of_week=None):
 
     Returns a note for the log, or raises ValueError if nothing qualified.
     """
+    # Read before overwriting: the movement is against what was there.
+    previous = provisional_field(entry)
+    previous_week = (entry.get('provisional') or {}).get('as_of_week')
+
     qualified = select_field(entry, standings_by_league)
+    movement = field_movement(previous, qualified, previous_week)
+
     entry['provisional'] = {
         'teams': qualified,
+        'bubble': bubble_teams(entry, standings_by_league, qualified),
+        'changes': movement,
         'computed_at': datetime.datetime.now().isoformat(timespec='seconds'),
         'as_of_week': int(as_of_week) if as_of_week is not None else None,
     }
+
+    moved = ''
+    if movement and (movement['in'] or movement['out']):
+        moved = (f", {len(movement['in'])} in and {len(movement['out'])} out "
+                 f"since week {movement['since_week']}")
     return (f"provisional field of {len(qualified)} for "
-            f"'{entry.get('name')}' (starts week {entry.get('start_week')})")
+            f"'{entry.get('name')}' (starts week {entry.get('start_week')})"
+            f"{moved}")
 
 
 def provisional_field(entry):
