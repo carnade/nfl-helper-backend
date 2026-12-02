@@ -676,3 +676,251 @@ class TestKeyingOlderData:
 
     def test_nothing_at_all_is_no_key(self):
         assert pt.participant_key(None) is None
+
+
+# ── On the bubble, and what moved ───────────────────────────────────────────
+
+class TestTheBubble:
+    """
+    Who is closest to getting in. A list of qualifiers cannot answer it: the
+    team one point outside looks exactly like the team two hundred points
+    outside, which is to say neither appears at all.
+    """
+
+    def test_each_league_shows_its_nearest_miss(self):
+        entry, _ = pt.validate_setup(a_setup())
+        qualified = pt.select_field(entry, THREE_LEAGUES)
+        bubble = pt.bubble_teams(entry, THREE_LEAGUES, qualified)
+
+        # Fifth in each of the three leagues, nobody else.
+        assert {b['playername'] for b in bubble} == {'erik', 'johan', 'olga'}
+        assert all(b['leagie_position'] == '5' for b in bubble)
+
+    def test_the_gap_is_to_that_leagues_own_cut_in_per_league_mode(self):
+        entry, _ = pt.validate_setup(a_setup())
+        qualified = pt.select_field(entry, THREE_LEAGUES)
+        bubble = {b['playername']: b for b in
+                  pt.bubble_teams(entry, THREE_LEAGUES, qualified)}
+
+        # Alpha's fourth is dina on 1200; erik is fifth on 1100.
+        assert bubble['erik']['behind'] == pytest.approx(100.0)
+        # Beta's fourth is ivar on 1150; johan is fifth on 1050.
+        assert bubble['johan']['behind'] == pytest.approx(100.0)
+
+    def test_the_gap_is_to_the_one_cut_in_overall_mode(self):
+        # Every league measured against the same line, because there is one.
+        entry, _ = pt.validate_setup(a_setup(
+            qualify={'mode': 'overall', 'count': 5}, advance_counts=[4, 3, 2]))
+        qualified = pt.select_field(entry, THREE_LEAGUES)
+        # Fifth overall is gustav on 1350, so that is the line.
+        assert qualified[-1]['qualifying_points'] == pytest.approx(1350.0)
+
+        bubble = {b['playername']: b for b in
+                  pt.bubble_teams(entry, THREE_LEAGUES, qualified)}
+        # Alpha's best non-qualifier is carl on 1300 — fifty off the line.
+        assert bubble['carl']['behind'] == pytest.approx(50.0)
+        # Gamma's is lars on 1325 — twenty-five off.
+        assert bubble['lars']['behind'] == pytest.approx(25.0)
+
+    def test_the_closest_comes_first(self):
+        entry, _ = pt.validate_setup(a_setup(
+            qualify={'mode': 'overall', 'count': 5}, advance_counts=[4, 3, 2]))
+        qualified = pt.select_field(entry, THREE_LEAGUES)
+        behinds = [b['behind'] for b in
+                   pt.bubble_teams(entry, THREE_LEAGUES, qualified)]
+        assert behinds == sorted(behinds)
+
+    def test_a_league_with_nobody_left_out_has_no_nearest_miss(self):
+        small = dict(THREE_LEAGUES)
+        small['L3'] = standings('L3', 'Gamma', [
+            ('c1', 'karin', 1425.0), ('c2', 'lars', 1325.0),
+            ('c3', 'maja', 1225.0), ('c4', 'nils', 1125.0),
+        ])
+        entry, _ = pt.validate_setup(a_setup())
+        qualified = pt.select_field(entry, small)
+        bubble = pt.bubble_teams(entry, small, qualified)
+        # All four of Gamma's teams got in, so there is no fifth to show.
+        assert 'L3' not in {b['league'] for b in bubble}
+        assert len(bubble) == 2
+
+    def test_an_owners_other_team_can_be_the_nearest_miss(self):
+        # It is a separate entry, so it is a legitimate answer to "who is next".
+        entry, _ = pt.validate_setup(a_setup(num_weeks=2, advance_counts=[6]))
+        leagues = TestAnOwnerWithTwoTeams.LEAGUES
+        qualified = pt.select_field(entry, leagues)
+        bubble = pt.bubble_teams(entry, leagues, qualified)
+        # Every league here has exactly four teams and all four qualify.
+        assert bubble == []
+
+    def test_it_is_stored_with_the_provisional_field(self):
+        entry, _ = pt.validate_setup(a_setup())
+        pt.preview_field(entry, THREE_LEAGUES, as_of_week=12)
+        assert len(entry['provisional']['bubble']) == 3
+
+
+class TestWhatMoved:
+    def test_the_first_reckoning_reports_no_movement(self):
+        # Everything is "in" against nothing, which says nothing at all.
+        entry, _ = pt.validate_setup(a_setup())
+        pt.preview_field(entry, THREE_LEAGUES, as_of_week=12)
+        assert entry['provisional']['changes'] is None
+
+    def test_an_unchanged_field_moves_nobody(self):
+        entry, _ = pt.validate_setup(a_setup())
+        pt.preview_field(entry, THREE_LEAGUES, as_of_week=12)
+        pt.preview_field(entry, THREE_LEAGUES, as_of_week=13)
+
+        changes = entry['provisional']['changes']
+        assert changes == {'since_week': 12, 'in': [], 'out': []}
+
+    def test_it_names_who_came_in_and_who_fell_out(self):
+        entry, _ = pt.validate_setup(a_setup())
+        pt.preview_field(entry, THREE_LEAGUES, as_of_week=12)
+
+        # erik overhauls dina for Alpha's last place.
+        moved = dict(THREE_LEAGUES)
+        moved['L1'] = standings('L1', 'Alpha', [
+            ('a1', 'anna', 1500.0), ('a2', 'bjorn', 1400.0),
+            ('a3', 'carl', 1300.0), ('a5', 'erik', 1250.0), ('a4', 'dina', 1200.0),
+        ])
+        pt.preview_field(entry, moved, as_of_week=13)
+
+        changes = entry['provisional']['changes']
+        assert changes['since_week'] == 12
+        assert [t['playername'] for t in changes['in']] == ['erik']
+        assert [t['playername'] for t in changes['out']] == ['dina']
+
+    def test_one_owners_teams_move_independently(self):
+        # The whole point of a playoff across leagues one person is in.
+        leagues = {k: standings(v['league_id'], v['name'],
+                                [(t['owner_id'], t['display_name'], t['points'])
+                                 for t in v['teams']])
+                   for k, v in TestAnOwnerWithTwoTeams.LEAGUES.items()}
+        entry, _ = pt.validate_setup(a_setup(
+            qualify={'mode': 'overall', 'count': 6},
+            num_weeks=2, advance_counts=[4]))
+        pt.preview_field(entry, leagues, as_of_week=12)
+        before = {pt.participant_key(t) for t in pt.provisional_field(entry)}
+        assert 'L1:o1' in before, "carnade's Alpha team is in on 1400"
+        assert 'L2:o1' not in before, "his Beta team is not, on 1250"
+
+        # His Beta team surges past the line; his Alpha team is untouched.
+        leagues['L2'] = standings('L2', 'BB60-2', [
+            ('o1', 'carnade', 1480.0), ('redhelge', 'Redhelge', 1450.0),
+            ('mrkack', 'MrKack', 1350.0), ('afog', 'Afog', 1150.0),
+        ])
+        pt.preview_field(entry, leagues, as_of_week=13)
+
+        changes = entry['provisional']['changes']
+        assert 'L2:o1' in {pt.participant_key(t) for t in changes['in']}
+        after = {pt.participant_key(t) for t in pt.provisional_field(entry)}
+        assert 'L1:o1' in after, "his other team was not disturbed"
+
+    def test_movement_is_against_the_week_it_is_compared_with(self):
+        entry, _ = pt.validate_setup(a_setup())
+        pt.preview_field(entry, THREE_LEAGUES, as_of_week=11)
+        pt.preview_field(entry, THREE_LEAGUES, as_of_week=14)
+        # The as-of week is now 14; the comparison is against week 11.
+        assert entry['provisional']['as_of_week'] == 14
+        assert entry['provisional']['changes']['since_week'] == 11
+
+    def test_a_diff_against_nothing_is_none(self):
+        assert pt.field_movement([], [{'league': 'L1', 'playerid': 'a'}], 12) is None
+        assert pt.field_movement(None, [], 12) is None
+
+
+class TestTheChasers:
+    """
+    Not just the nearest miss — everyone still within reach of the cut.
+
+    Sixty points, because a team scores 80 to 206 in a week. A league with a
+    pile-up behind its cut shows the pile-up rather than hiding it behind
+    whichever team happens to be first.
+    """
+
+    # Alpha's cut is dina on 1200. Behind her: 1195 (5 back), 1160 (40 back),
+    # 1130 (70 back — too far), 1000.
+    PACKED = {
+        'L1': standings('L1', 'Alpha', [
+            ('a1', 'anna', 1500.0), ('a2', 'bjorn', 1400.0),
+            ('a3', 'carl', 1300.0), ('a4', 'dina', 1200.0),
+            ('a5', 'erik', 1195.0), ('a6', 'frank', 1160.0),
+            ('a7', 'greta', 1130.0), ('a8', 'hugo', 1000.0),
+        ]),
+        'L2': standings('L2', 'Beta', [
+            ('b1', 'ida', 1450.0), ('b2', 'jan', 1350.0),
+            ('b3', 'kaj', 1250.0), ('b4', 'lena', 1150.0),
+            # Two hundred back: nowhere near, but still Beta's next in line.
+            ('b5', 'mats', 950.0), ('b6', 'nils', 900.0),
+        ]),
+    }
+
+    def setup_entry(self):
+        entry, error = pt.validate_setup(a_setup(
+            leagues=[{'league_id': 'L1', 'name': 'Alpha'},
+                     {'league_id': 'L2', 'name': 'Beta'}],
+            qualify={'mode': 'per_league', 'count': 4},
+            num_weeks=2, advance_counts=[6]))
+        assert error is None, error
+        return entry
+
+    def bubble(self):
+        entry = self.setup_entry()
+        qualified = pt.select_field(entry, self.PACKED)
+        return pt.bubble_teams(entry, self.PACKED, qualified)
+
+    def test_everyone_within_reach_is_listed_not_just_the_first(self):
+        names = [b['playername'] for b in self.bubble()]
+        # erik 5 back and frank 40 back are both chasing; greta at 70 is not.
+        assert 'erik' in names
+        assert 'frank' in names
+        assert 'greta' not in names
+
+    def test_a_league_can_contribute_several_rows(self):
+        by_league = [b['league'] for b in self.bubble()]
+        assert by_league.count('L1') == 2
+
+    def test_the_nearest_miss_is_listed_however_far_back_it_is(self):
+        # Beta's next in line is two hundred points away — far past the cutoff,
+        # and still the answer to "who is next in Beta".
+        row = next(b for b in self.bubble() if b['league'] == 'L2')
+        assert row['playername'] == 'mats'
+        assert row['behind'] == pytest.approx(200.0)
+
+    def test_only_the_nearest_miss_comes_from_a_league_with_no_pile_up(self):
+        # nils is 250 back, so Beta gives one row, not two.
+        assert [b['league'] for b in self.bubble()].count('L2') == 1
+
+    def test_the_nearest_is_flagged_as_such(self):
+        bubble = self.bubble()
+        flagged = {(b['league'], b['playername'])
+                   for b in bubble if b['nearest']}
+        assert flagged == {('L1', 'erik'), ('L2', 'mats')}
+        assert sum(1 for b in bubble if not b['nearest']) == 1
+
+    def test_closest_first_across_every_league(self):
+        behinds = [b['behind'] for b in self.bubble()]
+        assert behinds == sorted(behinds)
+
+    def test_the_cutoff_is_inclusive(self):
+        at_the_line = {
+            'L1': standings('L1', 'Alpha', [
+                ('a1', 'anna', 1500.0), ('a2', 'bjorn', 1400.0),
+                ('a3', 'carl', 1300.0), ('a4', 'dina', 1200.0),
+                ('a5', 'erik', 1190.0),
+                # Exactly sixty back: in, not out.
+                ('a6', 'frank', 1140.0),
+                ('a7', 'greta', 1139.0),
+            ]),
+            'L2': self.PACKED['L2'],
+        }
+        entry = self.setup_entry()
+        qualified = pt.select_field(entry, at_the_line)
+        names = [b['playername'] for b in
+                 pt.bubble_teams(entry, at_the_line, qualified)]
+        assert 'frank' in names
+        assert 'greta' not in names
+
+    def test_the_threshold_is_one_number_in_one_place(self):
+        # So it can be retuned without hunting through the selection logic.
+        assert pt.BUBBLE_WITHIN_POINTS == 60.0

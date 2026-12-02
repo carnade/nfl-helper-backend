@@ -2596,8 +2596,27 @@ def playoff_week_points(entry, week):
     return points
 
 
-def resolve_one_playoff(entry):
-    """Settle a scheduled playoff's field. Returns a note, or None if it could not."""
+def _league_week_or_none():
+    """Sleeper's league week, or None if it cannot be had.
+
+    Only used to label a provisional field "as things stand after week N", so
+    not knowing it costs a caption rather than the feature.
+    """
+    try:
+        return int(FantasyDataScraper().get_league_week())
+    except Exception as e:
+        print(f"{datetime.datetime.now()} - Could not read the league week: {e}")
+        return None
+
+
+def playoff_standings(entry):
+    """
+    Every chosen league's standings, or None if any one of them could not be read.
+
+    All or nothing deliberately. A field settled from three leagues out of four
+    locks in a playoff missing a whole league's qualifiers, and there is no
+    undoing that once a week has been played — so a partial answer is no answer.
+    """
     standings = {}
     for league in entry.get('leagues') or []:
         league_id = league['league_id']
@@ -2610,18 +2629,43 @@ def resolve_one_playoff(entry):
     missing = [lg['league_id'] for lg in entry.get('leagues') or []
                if lg['league_id'] not in standings]
     if missing:
-        # Settling a field from some of the leagues would lock in a playoff
-        # missing whole leagues' qualifiers, and there is no undoing that once
-        # a week has been played. Better to stay scheduled and try next pass.
-        print(f"{datetime.datetime.now()} - Not settling '{entry.get('name')}': "
-              f"no standings for {len(missing)} of "
-              f"{len(entry.get('leagues') or [])} league(s)")
+        print(f"{datetime.datetime.now()} - No standings for {len(missing)} of "
+              f"{len(entry.get('leagues') or [])} league(s) of "
+              f"'{entry.get('name')}'")
+        return None
+    return standings
+
+
+def resolve_one_playoff(entry):
+    """Settle a scheduled playoff's field. Returns a note, or None if it could not."""
+    standings = playoff_standings(entry)
+    if standings is None:
+        print(f"{datetime.datetime.now()} - Not settling '{entry.get('name')}' yet")
         return None
 
     try:
         return playoff_tournaments.resolve_field(entry, standings)
     except ValueError as e:
         print(f"{datetime.datetime.now()} - Not settling '{entry.get('name')}': {e}")
+        return None
+
+
+def preview_one_playoff(entry, league_week=None):
+    """
+    Work out who would qualify if the playoff started now. Returns a note, or None.
+
+    Never fatal: a playoff with no provisional field still works exactly as it
+    did, it just cannot say who is in line for it yet.
+    """
+    standings = playoff_standings(entry)
+    if standings is None:
+        return None
+
+    try:
+        return playoff_tournaments.preview_field(entry, standings, league_week)
+    except ValueError as e:
+        print(f"{datetime.datetime.now()} - No provisional field for "
+              f"'{entry.get('name')}': {e}")
         return None
 
 
@@ -2695,6 +2739,16 @@ def _advance_one_playoff(entry, league_week, season_type):
                 notes.append(note)
             else:
                 return notes
+        else:
+            # Still waiting. Refresh who *would* qualify, so the weeks between
+            # setting a playoff up and it starting are not a blank. This is the
+            # right cadence rather than a compromise: standings move only when
+            # games are played, and this pass runs after a week has finished and
+            # before the next begins.
+            note = preview_one_playoff(entry, league_week)
+            if note:
+                notes.append(note)
+            return notes
 
     while entry.get('status') == 'running':
         week = int(entry['week'])
@@ -6586,6 +6640,20 @@ def create_playoff_tournament(data):
     entry['created_at'] = datetime.datetime.now().isoformat()
 
     tournament_data[tournament_id] = entry
+
+    # Who would qualify as things stand. Costs three Sleeper calls per league,
+    # so it adds a second or two to creating a playoff — worth it, because the
+    # alternative is a playoff that says nothing about itself until the first
+    # Wednesday pass, which may be six days away. Best-effort: a playoff is
+    # perfectly valid without one.
+    try:
+        note = preview_one_playoff(entry, _league_week_or_none())
+        if note:
+            print(f"{datetime.datetime.now()} - {note}")
+    except Exception as e:
+        print(f"{datetime.datetime.now()} - Could not work out a provisional "
+              f"field for '{entry['name']}': {e}")
+
     save_tournament_data()
 
     print(f"{datetime.datetime.now()} - Created playoff {tournament_id}: "
@@ -6659,8 +6727,12 @@ def list_tournaments():
             }
 
             if tournament_type == 'playoff':
+                provisional = tournament.get('provisional') or {}
                 row.update({
                     'status': tournament.get('status'),
+                    'provisional_count': len(
+                        playoff_tournaments.provisional_field(tournament)),
+                    'provisional_as_of_week': provisional.get('as_of_week'),
                     'start_week': tournament.get('start_week'),
                     'num_weeks': tournament.get('num_weeks'),
                     'end_week': playoff_tournaments.end_week(tournament),
