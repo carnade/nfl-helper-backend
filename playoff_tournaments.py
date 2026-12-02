@@ -716,20 +716,18 @@ def alive_participants(entry):
             if p.get('eliminated_week') is None]
 
 
-def score_week(entry, points_by_league):
+def week_rows(entry, points_by_league):
     """
-    Score the week just played, make the cut, and move to the next week.
+    One row per surviving team, with what it scored.
 
     `points_by_league` is {league_id: {owner_id: points}}. A team whose league
     is missing from it scores zero rather than being skipped, because skipping
     it would quietly shrink the field and leave a team in the playoff without
     ever having had to survive a week.
 
-    Returns a note for the log.
+    Shared by score_week() and preliminary_week() so Tuesday's figures and
+    Wednesday's are the same figures, read at different times.
     """
-    week = int(entry['week'])
-    survivors_wanted = _cut_for(entry, week)
-
     rows = []
     for participant in alive_participants(entry):
         league_points = points_by_league.get(participant['league']) or {}
@@ -744,8 +742,68 @@ def score_week(entry, points_by_league):
             'qualifying_points': participant.get('qualifying_points'),
             'points': round(_as_float(league_points.get(participant['playerid'])), 2),
         })
+    return rows
 
-    ranked = rank_rows(rows)
+
+def preliminary_week(entry, points_by_league):
+    """
+    Score the finished week without cutting anyone.
+
+    The cut cannot be undone and the boundary is tight — measured at 1.18 and
+    2.28 points on two real playoffs — so eliminating a team on numbers that
+    may still move is a mistake that cannot be corrected. The NFL issues stat
+    corrections into midweek, and a single reclassified catch moves more than
+    that boundary.
+
+    So Tuesday reads the week and shows it, marking who *would* go through, and
+    Wednesday's score_week() makes it so from whatever the numbers say then.
+    Nothing here touches `participants`, `week` or `results`: a preliminary
+    reckoning is a view, and dropping it changes nothing.
+    """
+    week = int(entry['week'])
+    keep = _cut_for(entry, week)
+    ranked = rank_rows(week_rows(entry, points_by_league))
+
+    for position, row in enumerate(ranked, start=1):
+        row['would_advance'] = keep is None or position <= keep
+
+    entry['preliminary'] = {
+        'week': week,
+        'rows': ranked,
+        'advancing': keep,
+        'is_final_week': keep is None,
+        'computed_at': datetime.datetime.now().isoformat(timespec='seconds'),
+    }
+    return (f"week {week} of '{entry.get('name')}' read as preliminary: "
+            f"{len(ranked)} scored, "
+            f"{'the final' if keep is None else f'{keep} would advance'}")
+
+
+def preliminary_reckoning(entry):
+    """The stored preliminary week, or None."""
+    preliminary = entry.get('preliminary')
+    if not isinstance(preliminary, dict):
+        return None
+    return preliminary if isinstance(preliminary.get('rows'), list) else None
+
+
+def score_week(entry, points_by_league):
+    """
+    Score the week just played, make the cut, and move to the next week.
+
+    `points_by_league` is {league_id: {owner_id: points}}. A team whose league
+    is missing from it scores zero rather than being skipped, because skipping
+    it would quietly shrink the field and leave a team in the playoff without
+    ever having had to survive a week.
+
+    Returns a note for the log.
+    """
+    week = int(entry['week'])
+    survivors_wanted = _cut_for(entry, week)
+    ranked = rank_rows(week_rows(entry, points_by_league))
+
+    # The week is being settled, so any preliminary reckoning of it is spent.
+    entry.pop('preliminary', None)
 
     if survivors_wanted is None:
         # The final week. Nobody is eliminated — they got here — so the week is

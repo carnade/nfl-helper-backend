@@ -223,6 +223,24 @@ class TestSchedule:
             "cron[day_of_week='wed', hour='6', minute='0']",
         ]
 
+    def test_playoff_weeks_are_read_tuesday_and_settled_wednesday(self):
+        """Tuesday shows the week; Wednesday decides it.
+
+        08:30 rather than 08:00 because that hour carries the fantasy-points
+        refresh, which is heavy, and there is one scheduler worker — a job
+        queued behind it can be dropped as a misfire if it overruns the grace
+        time.
+        """
+        assert triggers_for("read_playoff_weeks") == [
+            "cron[day_of_week='tue', hour='8', minute='30']",
+        ]
+        read = [s for s in fire_slots() if s[0] == "read_playoff_weeks"]
+        settle = [s for s in fire_slots() if s[0] == "advance_playoff_tournaments"]
+        assert len(read) == 1 and len(settle) == 1
+        # The reading must come first in the week, or it would be describing a
+        # week that had already been settled.
+        assert DAYS.index(read[0][1]) < DAYS.index(settle[0][1])
+
     def test_playoffs_are_advanced_wednesday_an_hour_after_the_dfs_pass(self):
         """One scheduler worker, so two jobs in the same hour queue up.
 

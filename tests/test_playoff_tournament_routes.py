@@ -668,3 +668,156 @@ class TestTheProvisionalField:
         # rather than doing nothing at all.
         assert body['did'], "it says what it did"
         assert len(pt.provisional_field(entry)) == 8
+
+
+class TestTheTuesdayPass:
+    """
+    Reads each running playoff's finished week and cuts nobody. Monday night
+    ends about 04:30 UTC, so by Tuesday morning the games are played — but stat
+    corrections run into midweek and the cut cannot be undone.
+    """
+
+    def running(self):
+        entry = a_playoff()
+        pt.resolve_field(entry, TWO_LEAGUES)
+        return entry
+
+    def test_it_reads_a_finished_week(self, at_week):
+        entry = self.running()
+        at_week(16)
+
+        notes = nh.read_playoff_weeks()
+
+        assert any('preliminary' in note for note in notes)
+        preliminary = pt.preliminary_reckoning(entry)
+        assert preliminary['week'] == 15
+        assert preliminary['advancing'] == 4
+        assert len(preliminary['rows']) == 8
+
+    def test_it_cuts_nobody_and_does_not_advance(self, at_week):
+        entry = self.running()
+        at_week(16)
+
+        nh.read_playoff_weeks()
+
+        assert len(pt.alive_participants(entry)) == 8
+        assert entry['week'] == 15
+        assert entry['results'] == {}
+
+    def test_it_leaves_a_week_still_in_progress_alone(self, at_week):
+        entry = self.running()
+        at_week(15)
+
+        assert nh.read_playoff_weeks() == []
+        assert pt.preliminary_reckoning(entry) is None
+
+    def test_a_scheduled_playoff_has_no_week_to_read(self, at_week):
+        entry = a_playoff()
+        at_week(16)
+        assert nh.read_playoff_weeks() == []
+        assert 'preliminary' not in entry
+
+    def test_a_finished_playoff_has_no_week_to_read(self, at_week):
+        entry = self.running()
+        entry['status'] = 'finished'
+        at_week(18)
+        assert nh.read_playoff_weeks() == []
+
+    def test_the_wednesday_pass_then_settles_it_and_clears_the_reading(
+            self, at_week):
+        entry = self.running()
+        at_week(16)
+        nh.read_playoff_weeks()
+        assert pt.preliminary_reckoning(entry) is not None
+
+        nh.advance_playoff_tournaments()
+
+        assert len(pt.alive_participants(entry)) == 4
+        assert entry['week'] == 16
+        assert '15' in entry['results']
+        # Otherwise the page would show week 15 twice, settled and not.
+        assert pt.preliminary_reckoning(entry) is None
+
+    def test_an_unreadable_sleeper_stops_it_without_damage(self, monkeypatch):
+        entry = self.running()
+
+        def boom(*a, **k):
+            raise RuntimeError("sleeper unreachable")
+
+        monkeypatch.setattr(nh.requests, "get", boom)
+        assert nh.read_playoff_weeks() == []
+        assert pt.preliminary_reckoning(entry) is None
+
+    def test_one_broken_playoff_does_not_stop_another(self, at_week):
+        good = self.running()
+        broken, _ = pt.validate_setup(SETUP)
+        broken['id'] = 'T2'
+        pt.resolve_field(broken, TWO_LEAGUES)
+        broken['advance_counts'] = "not a list at all"
+        nh.tournament_data['T2'] = broken
+        at_week(16)
+
+        nh.read_playoff_weeks()
+
+        assert pt.preliminary_reckoning(good) is not None
+
+    def test_a_single_week_tournament_is_not_touched(self, at_week):
+        nh.tournament_data['T9'] = {'id': 'T9', 'name': 'One Week', 'week': 12,
+                                    'type': 'pts', 'players': []}
+        at_week(16)
+        nh.read_playoff_weeks()
+        assert 'preliminary' not in nh.tournament_data['T9']
+
+    def test_the_listing_says_which_week_has_been_read(self, client, at_week):
+        self.running()
+        at_week(16)
+        nh.read_playoff_weeks()
+
+        row = client.get('/tournament/list').get_json()['tournaments'][0]
+        assert row['preliminary_week'] == 15
+
+    def test_the_listing_says_nothing_when_none_has_been(self, client):
+        self.running()
+        row = client.get('/tournament/list').get_json()['tournaments'][0]
+        assert row['preliminary_week'] is None
+
+
+class TestReadingAWeekByHand:
+    def test_an_organiser_can_read_a_finished_week(self, client, at_week):
+        entry = a_playoff()
+        pt.resolve_field(entry, TWO_LEAGUES)
+        at_week(16)
+
+        body = admin_post(client, '/admin/tournament/T1/preliminary').get_json()
+
+        assert body['preliminary_week'] == 15
+        assert body['advancing'] == 4
+        assert body['scored'] == 8
+        assert body['did']
+        # And still nobody out.
+        assert len(pt.alive_participants(entry)) == 8
+
+    def test_reading_a_week_still_in_progress_is_not_an_error(
+            self, client, at_week):
+        entry = a_playoff()
+        pt.resolve_field(entry, TWO_LEAGUES)
+        at_week(15)
+
+        resp = admin_post(client, '/admin/tournament/T1/preliminary')
+        assert resp.status_code == 200
+        assert resp.get_json()['did'] == []
+
+    def test_a_single_week_tournament_has_no_weeks_to_read(self, client):
+        nh.tournament_data['T9'] = {'id': 'T9', 'name': 'x', 'week': 12,
+                                    'type': 'pts', 'players': []}
+        resp = admin_post(client, '/admin/tournament/T9/preliminary')
+        assert resp.status_code == 400
+        assert "only a playoff" in resp.get_json()['error']
+
+    def test_an_unknown_id_is_a_404(self, client):
+        assert admin_post(
+            client, '/admin/tournament/nope/preliminary').status_code == 404
+
+    def test_it_is_for_organisers_only(self, client):
+        a_playoff()
+        assert client.post('/admin/tournament/T1/preliminary').status_code == 403

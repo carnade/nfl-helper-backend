@@ -2669,6 +2669,84 @@ def preview_one_playoff(entry, league_week=None):
         return None
 
 
+def read_playoff_weeks(only_id=None):
+    """
+    Tuesday pass: read each running playoff's finished week without cutting.
+
+    Monday night ends about 04:30 UTC, so by Tuesday morning every game of the
+    week has been played and the scores can be shown. What cannot safely be
+    done yet is the cut: the NFL issues stat corrections into midweek, and the
+    cut boundary is tight — measured at 1.18 and 2.28 points on two real
+    playoffs — so a single reclassified catch can decide who goes out. Being
+    eliminated cannot be undone.
+
+    So this shows the week and marks who would go through; Wednesday's
+    advance_playoff_tournaments() makes it so, from whatever the numbers say by
+    then. Touches nothing but the `preliminary` view.
+    """
+    global tournament_data
+
+    state = nfl_state_for_playoffs()
+    if state is None:
+        return []
+    league_week, season_type = state
+
+    notes = []
+    for tid, entry in list(tournament_data.items()):
+        if entry.get('type') != 'playoff':
+            continue
+        if only_id is not None and tid != only_id:
+            continue
+        if entry.get('status') != 'running':
+            continue
+
+        try:
+            end = playoff_tournaments.end_week(entry)
+            week = int(entry['week'])
+            if end is None or week > end:
+                continue
+            if not _week_has_been_played(week, league_week, season_type, end):
+                continue
+            notes.append(playoff_tournaments.preliminary_week(
+                entry, playoff_week_points(entry, week)))
+        except Exception as e:
+            print(f"{datetime.datetime.now()} - Error reading playoff "
+                  f"'{entry.get('name')}' ({tid}): {e}")
+            import traceback
+            traceback.print_exc()
+
+    if notes:
+        save_tournament_data()
+        for note in notes:
+            print(f"{datetime.datetime.now()} - {note}")
+    return notes
+
+
+def nfl_state_for_playoffs():
+    """
+    Sleeper's league week and season type, or None if they cannot be had.
+
+    Sleeper's own week, not get_current_week(): that one holds the previous week
+    from Tuesday to Thursday for the benefit of results pages, and here it would
+    make the week that has just finished look current.
+    """
+    try:
+        state = requests.get('https://api.sleeper.app/v1/state/nfl', timeout=10)
+        state.raise_for_status()
+        state = state.json() or {}
+        league_week = int(state.get('week') or 0)
+        season_type = (state.get('season_type') or 'regular').strip().lower()
+    except Exception as e:
+        print(f"{datetime.datetime.now()} - Playoff pass skipped: could not read "
+              f"Sleeper's state: {e}")
+        return None
+
+    if not league_week:
+        print(f"{datetime.datetime.now()} - Playoff pass skipped: Sleeper gave no week")
+        return None
+    return league_week, season_type
+
+
 def advance_playoff_tournaments(only_id=None):
     """
     Wednesday pass: settle fields that are due, and score weeks that have
@@ -2685,20 +2763,10 @@ def advance_playoff_tournaments(only_id=None):
     """
     global tournament_data
 
-    try:
-        state = requests.get('https://api.sleeper.app/v1/state/nfl', timeout=10)
-        state.raise_for_status()
-        state = state.json() or {}
-        league_week = int(state.get('week') or 0)
-        season_type = (state.get('season_type') or 'regular').strip().lower()
-    except Exception as e:
-        print(f"{datetime.datetime.now()} - Playoff pass skipped: could not read "
-              f"Sleeper's state: {e}")
+    state = nfl_state_for_playoffs()
+    if state is None:
         return []
-
-    if not league_week:
-        print(f"{datetime.datetime.now()} - Playoff pass skipped: Sleeper gave no week")
-        return []
+    league_week, season_type = state
 
     notes = []
     for tid, entry in list(tournament_data.items()):
@@ -2779,6 +2847,20 @@ def _week_has_been_played(week, league_week, season_type, end):
         return True
     return season_type in ('post', 'postseason') and week >= end
 
+
+# Read each running playoff's finished week, Tuesday 08:30 UTC. Monday night
+# ends about 04:30, so every game has been played by then.
+#
+# 08:30 rather than 08:00: that hour already carries the fantasy-points refresh,
+# which is one of the heavy jobs, and there is a single scheduler worker — a job
+# queued behind it risks being dropped as a misfire if it overruns the grace
+# time. Half an hour is clear of it.
+#
+# It deliberately does not cut anyone. See read_playoff_weeks().
+scheduler.add_job(
+    func=read_playoff_weeks,
+    trigger=CronTrigger(day_of_week="tue", hour=8, minute=30)
+)
 
 # Settle playoff fields and score finished playoff weeks, Wednesday 07:00 UTC.
 # An hour after the DFS scoring pass rather than alongside it: there is one
@@ -6732,6 +6814,9 @@ def list_tournaments():
                     'status': tournament.get('status'),
                     'provisional_count': len(
                         playoff_tournaments.provisional_field(tournament)),
+                    'preliminary_week': (
+                        (playoff_tournaments.preliminary_reckoning(tournament)
+                         or {}).get('week')),
                     'provisional_as_of_week': provisional.get('as_of_week'),
                     'start_week': tournament.get('start_week'),
                     'num_weeks': tournament.get('num_weeks'),
@@ -6799,6 +6884,40 @@ def admin_trigger_tournament_cleanup():
         import traceback
         traceback.print_exc()
         return jsonify({"error": str(e)}), 500
+
+
+@app.route('/admin/tournament/<id>/preliminary', methods=['POST'])
+def admin_read_playoff_week(id):
+    """
+    Read a playoff's finished week now, without cutting anyone.
+
+    What the Tuesday pass does, on demand. Separate from /advance because the
+    two are different in the way that matters: this one cannot change the
+    competition, and /advance can. Having to pick between them is the point.
+    """
+    if id not in tournament_data:
+        return jsonify({"error": f"Tournament '{id}' not found"}), 404
+
+    entry = tournament_data[id]
+    if entry.get('type') != 'playoff':
+        return jsonify({
+            "error": f"Tournament '{id}' is a {entry.get('type', 'single-week')} "
+                     f"tournament; only a playoff has weeks to read."
+        }), 400
+
+    notes = read_playoff_weeks(only_id=id)
+    preliminary = playoff_tournaments.preliminary_reckoning(entry) or {}
+    return jsonify({
+        "name": entry.get('name'),
+        "status": entry.get('status'),
+        "week": entry.get('week'),
+        "preliminary_week": preliminary.get('week'),
+        "advancing": preliminary.get('advancing'),
+        "scored": len(preliminary.get('rows') or []),
+        # Empty when the week is not finished, which is the normal answer
+        # before Tuesday rather than a failure.
+        "did": notes,
+    }), 200
 
 
 @app.route('/admin/tournament/<id>/advance', methods=['POST'])

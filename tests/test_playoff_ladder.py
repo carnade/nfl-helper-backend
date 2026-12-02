@@ -924,3 +924,129 @@ class TestTheChasers:
     def test_the_threshold_is_one_number_in_one_place(self):
         # So it can be retuned without hunting through the selection logic.
         assert pt.BUBBLE_WITHIN_POINTS == 60.0
+
+
+class TestReadingAWeekWithoutCutting:
+    """
+    Tuesday reads the week; Wednesday decides it.
+
+    The cut cannot be undone and the boundary is tight — 1.18 and 2.28 points
+    on two real playoffs — while the NFL issues stat corrections into midweek.
+    So the figures are shown as soon as the games are played, and nobody is
+    eliminated on numbers that may still move.
+    """
+
+    def running(self):
+        entry, error = pt.validate_setup(a_setup())
+        assert error is None, error
+        pt.resolve_field(entry, THREE_LEAGUES)
+        return entry
+
+    def test_it_marks_who_would_go_through(self):
+        entry = self.running()
+        pt.preliminary_week(entry, descending_scores(entry))
+
+        preliminary = pt.preliminary_reckoning(entry)
+        assert preliminary['week'] == 15
+        assert preliminary['advancing'] == 8
+        assert len(preliminary['rows']) == 12
+        assert sum(1 for r in preliminary['rows'] if r['would_advance']) == 8
+        assert preliminary['rows'][0]['would_advance'] is True
+        assert preliminary['rows'][-1]['would_advance'] is False
+
+    def test_it_eliminates_nobody(self):
+        # The whole point. A preliminary reckoning is a view.
+        entry = self.running()
+        pt.preliminary_week(entry, descending_scores(entry))
+
+        assert len(pt.alive_participants(entry)) == 12
+        assert all(p['eliminated_week'] is None for p in entry['participants'])
+
+    def test_it_does_not_move_the_week_on(self):
+        entry = self.running()
+        pt.preliminary_week(entry, descending_scores(entry))
+        assert entry['week'] == 15
+        assert entry['status'] == 'running'
+
+    def test_it_does_not_write_a_result(self):
+        # results is the record of settled weeks, and this week is not settled.
+        entry = self.running()
+        pt.preliminary_week(entry, descending_scores(entry))
+        assert entry['results'] == {}
+
+    def test_the_figures_are_the_same_ones_wednesday_would_use(self):
+        entry = self.running()
+        points = descending_scores(entry)
+        pt.preliminary_week(entry, points)
+        preliminary = {r['key']: r['points']
+                       for r in pt.preliminary_reckoning(entry)['rows']}
+
+        pt.score_week(entry, points)
+        final = {r['key']: r['points'] for r in entry['results']['15']}
+        assert preliminary == final
+
+    def test_who_would_go_through_is_who_does(self):
+        entry = self.running()
+        points = descending_scores(entry)
+        pt.preliminary_week(entry, points)
+        would = {r['key'] for r in pt.preliminary_reckoning(entry)['rows']
+                 if r['would_advance']}
+
+        pt.score_week(entry, points)
+        did = {r['key'] for r in entry['results']['15'] if r['advanced']}
+        assert would == did
+
+    def test_a_later_correction_changes_the_answer(self):
+        # Which is exactly why Tuesday does not cut. Scores one point apart
+        # mean the eighth and ninth places are a stat correction away from
+        # swapping, and being eliminated cannot be undone.
+        entry = self.running()
+        tuesday = scores(entry, **{n: 200.0 - i for i, n in enumerate(DESCENDING)})
+        pt.preliminary_week(entry, tuesday)
+
+        rows = pt.preliminary_reckoning(entry)['rows']
+        # ivar is eighth on 193 and would go through; karin is ninth on 192.
+        assert rows[7]['playername'] == 'ivar' and rows[7]['would_advance']
+        assert rows[8]['playername'] == 'karin' and not rows[8]['would_advance']
+
+        # By Wednesday karin has been credited another 2.5, putting her above
+        # ivar. No ties are created, so the swap is unambiguous.
+        wednesday = {lid: dict(pts) for lid, pts in tuesday.items()}
+        ivar = next(p for p in entry['participants'] if p['playername'] == 'ivar')
+        karin = next(p for p in entry['participants'] if p['playername'] == 'karin')
+        wednesday[karin['league']][karin['playerid']] += 2.5
+
+        pt.score_week(entry, wednesday)
+        assert karin['eliminated_week'] is None, "the correction saved karin"
+        assert ivar['eliminated_week'] == 15, "and cost ivar his place"
+        # Had Tuesday cut, karin would have been out for good.
+
+    def test_scoring_the_week_clears_the_preliminary_reckoning(self):
+        entry = self.running()
+        pt.preliminary_week(entry, descending_scores(entry))
+        assert pt.preliminary_reckoning(entry) is not None
+
+        pt.score_week(entry, descending_scores(entry))
+        # Otherwise the page would show the week twice, once settled and once not.
+        assert pt.preliminary_reckoning(entry) is None
+
+    def test_the_final_week_has_nobody_to_cut(self):
+        entry = self.running()
+        entry['week'] = 18
+        pt.preliminary_week(entry, descending_scores(entry))
+
+        preliminary = pt.preliminary_reckoning(entry)
+        assert preliminary['advancing'] is None
+        assert preliminary['is_final_week'] is True
+        assert all(r['would_advance'] for r in preliminary['rows'])
+
+    def test_reading_it_twice_replaces_rather_than_doubles(self):
+        entry = self.running()
+        pt.preliminary_week(entry, descending_scores(entry))
+        pt.preliminary_week(entry, descending_scores(entry))
+        assert len(pt.preliminary_reckoning(entry)['rows']) == 12
+
+    def test_a_malformed_reckoning_reads_as_none(self):
+        assert pt.preliminary_reckoning({'preliminary': 'nonsense'}) is None
+        assert pt.preliminary_reckoning({'preliminary': {'rows': 'nope'}}) is None
+        assert pt.preliminary_reckoning({}) is None
