@@ -48,6 +48,20 @@ LAST_PLAYABLE_WEEK = 18
 #                qualify even if four of them share a league
 QUALIFY_MODES = ('per_league', 'overall')
 
+# How close a non-qualifier has to be to the cut to be worth listing as a
+# chaser. Each league's nearest miss is always shown whatever its gap — a league
+# with nobody within reach still has a next-in-line — and anyone else inside
+# this many points joins it.
+#
+# Sixty, measured rather than guessed. A team scores between 80 and 206 in a
+# week (the real spread across these five leagues in week 12, median 137), so
+# sixty points of season total is about the difference between a median week and
+# a poor one: the distance a chasing team can still make up in one Sunday.
+# Twenty was tried first and is far too tight at this scale — season totals run
+# to ~1700, so it is barely 1% and showed no chasers at all beyond the five
+# nearest misses, while sixty shows four real ones.
+BUBBLE_WITHIN_POINTS = 60.0
+
 # A playoff week with one team in it is not a final. Two is the smallest real
 # contest, so that is the floor for the last cut.
 MIN_FINALISTS = 2
@@ -507,6 +521,13 @@ def bubble_teams(entry, standings_by_league, qualified):
     - overall: there is one cut across the pool, so every league's nearest miss
       is measured against the same line.
 
+    Each league's nearest miss is always listed, whatever its gap, so every
+    league has a next-in-line. Anyone else within BUBBLE_WITHIN_POINTS of the
+    cut joins it, so a league with three teams in a pile-up shows all three
+    rather than hiding two behind the first. Teams below a league's cut run in
+    descending order of points, so once one is too far back every later one is
+    too — hence the early stop.
+
     A league all of whose teams qualified has no nearest miss and is left out
     rather than given an empty row.
     """
@@ -535,9 +556,15 @@ def bubble_teams(entry, standings_by_league, qualified):
         if cut is None:
             continue
 
+        chasing = 0
         for position, team in enumerate(teams, start=1):
             if f"{standings['league_id']}:{team['owner_id']}" in qualified_keys:
                 continue
+            behind = round(cut - _as_float(team['points']), 2)
+            # The first one goes in regardless; the rest only while they are
+            # close enough to be chasing rather than merely present.
+            if chasing and behind > BUBBLE_WITHIN_POINTS:
+                break
             bubble.append({
                 'league': standings['league_id'],
                 'league_name': standings['name'],
@@ -546,10 +573,13 @@ def bubble_teams(entry, standings_by_league, qualified):
                 'playerid': team['owner_id'],
                 'key': f"{standings['league_id']}:{team['owner_id']}",
                 'qualifying_points': team['points'],
-                'behind': round(cut - _as_float(team['points']), 2),
+                'behind': behind,
+                'nearest': chasing == 0,
             })
-            break
+            chasing += 1
 
+    # Closest first across every league, so the real contenders are at the top
+    # whichever league they are in.
     bubble.sort(key=lambda t: t['behind'])
     return bubble
 

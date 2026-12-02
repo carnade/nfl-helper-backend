@@ -827,3 +827,100 @@ class TestWhatMoved:
     def test_a_diff_against_nothing_is_none(self):
         assert pt.field_movement([], [{'league': 'L1', 'playerid': 'a'}], 12) is None
         assert pt.field_movement(None, [], 12) is None
+
+
+class TestTheChasers:
+    """
+    Not just the nearest miss — everyone still within reach of the cut.
+
+    Sixty points, because a team scores 80 to 206 in a week. A league with a
+    pile-up behind its cut shows the pile-up rather than hiding it behind
+    whichever team happens to be first.
+    """
+
+    # Alpha's cut is dina on 1200. Behind her: 1195 (5 back), 1160 (40 back),
+    # 1130 (70 back — too far), 1000.
+    PACKED = {
+        'L1': standings('L1', 'Alpha', [
+            ('a1', 'anna', 1500.0), ('a2', 'bjorn', 1400.0),
+            ('a3', 'carl', 1300.0), ('a4', 'dina', 1200.0),
+            ('a5', 'erik', 1195.0), ('a6', 'frank', 1160.0),
+            ('a7', 'greta', 1130.0), ('a8', 'hugo', 1000.0),
+        ]),
+        'L2': standings('L2', 'Beta', [
+            ('b1', 'ida', 1450.0), ('b2', 'jan', 1350.0),
+            ('b3', 'kaj', 1250.0), ('b4', 'lena', 1150.0),
+            # Two hundred back: nowhere near, but still Beta's next in line.
+            ('b5', 'mats', 950.0), ('b6', 'nils', 900.0),
+        ]),
+    }
+
+    def setup_entry(self):
+        entry, error = pt.validate_setup(a_setup(
+            leagues=[{'league_id': 'L1', 'name': 'Alpha'},
+                     {'league_id': 'L2', 'name': 'Beta'}],
+            qualify={'mode': 'per_league', 'count': 4},
+            num_weeks=2, advance_counts=[6]))
+        assert error is None, error
+        return entry
+
+    def bubble(self):
+        entry = self.setup_entry()
+        qualified = pt.select_field(entry, self.PACKED)
+        return pt.bubble_teams(entry, self.PACKED, qualified)
+
+    def test_everyone_within_reach_is_listed_not_just_the_first(self):
+        names = [b['playername'] for b in self.bubble()]
+        # erik 5 back and frank 40 back are both chasing; greta at 70 is not.
+        assert 'erik' in names
+        assert 'frank' in names
+        assert 'greta' not in names
+
+    def test_a_league_can_contribute_several_rows(self):
+        by_league = [b['league'] for b in self.bubble()]
+        assert by_league.count('L1') == 2
+
+    def test_the_nearest_miss_is_listed_however_far_back_it_is(self):
+        # Beta's next in line is two hundred points away — far past the cutoff,
+        # and still the answer to "who is next in Beta".
+        row = next(b for b in self.bubble() if b['league'] == 'L2')
+        assert row['playername'] == 'mats'
+        assert row['behind'] == pytest.approx(200.0)
+
+    def test_only_the_nearest_miss_comes_from_a_league_with_no_pile_up(self):
+        # nils is 250 back, so Beta gives one row, not two.
+        assert [b['league'] for b in self.bubble()].count('L2') == 1
+
+    def test_the_nearest_is_flagged_as_such(self):
+        bubble = self.bubble()
+        flagged = {(b['league'], b['playername'])
+                   for b in bubble if b['nearest']}
+        assert flagged == {('L1', 'erik'), ('L2', 'mats')}
+        assert sum(1 for b in bubble if not b['nearest']) == 1
+
+    def test_closest_first_across_every_league(self):
+        behinds = [b['behind'] for b in self.bubble()]
+        assert behinds == sorted(behinds)
+
+    def test_the_cutoff_is_inclusive(self):
+        at_the_line = {
+            'L1': standings('L1', 'Alpha', [
+                ('a1', 'anna', 1500.0), ('a2', 'bjorn', 1400.0),
+                ('a3', 'carl', 1300.0), ('a4', 'dina', 1200.0),
+                ('a5', 'erik', 1190.0),
+                # Exactly sixty back: in, not out.
+                ('a6', 'frank', 1140.0),
+                ('a7', 'greta', 1139.0),
+            ]),
+            'L2': self.PACKED['L2'],
+        }
+        entry = self.setup_entry()
+        qualified = pt.select_field(entry, at_the_line)
+        names = [b['playername'] for b in
+                 pt.bubble_teams(entry, at_the_line, qualified)]
+        assert 'frank' in names
+        assert 'greta' not in names
+
+    def test_the_threshold_is_one_number_in_one_place(self):
+        # So it can be retuned without hunting through the selection logic.
+        assert pt.BUBBLE_WITHIN_POINTS == 60.0
