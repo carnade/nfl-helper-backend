@@ -58,13 +58,21 @@ WEEK_POINTS = {
 }
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def no_network(monkeypatch):
-    """Serve the fixed standings and points instead of calling Sleeper."""
+    """Serve the fixed standings and points instead of calling Sleeper.
+
+    Autouse since creating a playoff works out a provisional field, which reads
+    the standings — without this, every creation test made live HTTP calls for
+    league ids that do not exist, and only passed because the failure is
+    handled. A test that wants the read to fail patches it again itself.
+    """
     monkeypatch.setattr(pt, "fetch_standings",
                         lambda lid, **k: TWO_LEAGUES[lid])
     monkeypatch.setattr(pt, "fetch_team_points",
                         lambda lid, week, **k: dict(WEEK_POINTS.get(lid, {})))
+    monkeypatch.setattr(nh.FantasyDataScraper, "get_league_week",
+                        lambda self: 12)
 
 
 @pytest.fixture
@@ -519,3 +527,144 @@ class TestDeletingOne:
         a_playoff()
         assert client.delete('/admin/tournament/T1').status_code == 403
         assert 'T1' in nh.tournament_data
+
+
+class TestTheProvisionalField:
+    """
+    Who *would* qualify, for a playoff that has not started.
+
+    A playoff set up in week 12 for week 15 correctly has nobody in it, which
+    is unhelpful for three weeks. This is the answer to the question worth
+    asking meanwhile, kept plainly apart from the real field so nothing can
+    mistake one for the other.
+    """
+
+    def test_creating_one_works_out_who_is_in_line(self, client):
+        body = client.post('/tournament', json=SETUP).get_json()
+
+        # Still nobody actually in it.
+        assert body['participants'] == []
+        assert body['status'] == 'scheduled'
+        # But it can say who would be.
+        assert len(body['provisional']['teams']) == 8
+        assert body['provisional']['as_of_week'] == 12
+        assert body['provisional']['computed_at']
+
+    def test_the_provisional_field_is_picked_by_the_same_rules(self, client):
+        body = client.post('/tournament', json=SETUP).get_json()
+        teams = body['provisional']['teams']
+
+        # Top four of each league, seeded across both — exactly what resolving
+        # would produce from the same standings.
+        assert [t['playername'] for t in teams] == [
+            'anna', 'frida', 'bjorn', 'gustav', 'carl', 'hanna', 'dina', 'ivar']
+        assert [t['seed'] for t in teams] == list(range(1, 9))
+        assert 'erik' not in {t['playername'] for t in teams}
+
+    def test_it_is_refreshed_while_the_playoff_waits(self, at_week, monkeypatch):
+        entry = a_playoff()
+        entry.pop('provisional', None)
+        at_week(13)
+
+        notes = nh.advance_playoff_tournaments()
+
+        assert any('provisional' in note for note in notes)
+        assert len(pt.provisional_field(entry)) == 8
+        assert entry['provisional']['as_of_week'] == 13
+        # And it has still not started.
+        assert entry['status'] == 'scheduled'
+        assert entry['participants'] == []
+
+    def test_a_later_pass_replaces_the_earlier_answer(self, at_week, monkeypatch):
+        entry = a_playoff()
+        at_week(13)
+        nh.advance_playoff_tournaments()
+
+        # erik overtakes dina for the last place in Alpha.
+        moved = dict(TWO_LEAGUES)
+        moved['L1'] = standings('L1', 'Alpha', [
+            ('a1', 'anna', 1500.0), ('a2', 'bjorn', 1400.0),
+            ('a3', 'carl', 1300.0), ('a5', 'erik', 1260.0), ('a4', 'dina', 1200.0),
+        ])
+        monkeypatch.setattr(pt, "fetch_standings", lambda lid, **k: moved[lid])
+        at_week(14)
+        nh.advance_playoff_tournaments()
+
+        names = {t['playername'] for t in pt.provisional_field(entry)}
+        assert 'erik' in names, "the provisional field tracks the standings"
+        assert 'dina' not in names
+        assert entry['provisional']['as_of_week'] == 14
+
+    def test_settling_the_field_clears_the_provisional_one(self, at_week):
+        entry = a_playoff()
+        at_week(13)
+        nh.advance_playoff_tournaments()
+        assert entry.get('provisional')
+
+        at_week(15)
+        nh.advance_playoff_tournaments()
+
+        # Two answers to "who is in it" on one page would be worse than none.
+        assert entry['status'] == 'running'
+        assert 'provisional' not in entry
+        assert len(entry['participants']) == 8
+
+    def test_a_running_playoff_is_never_given_one(self, at_week):
+        entry = a_playoff()
+        pt.resolve_field(entry, TWO_LEAGUES)
+        at_week(16)
+
+        nh.advance_playoff_tournaments()
+
+        assert 'provisional' not in entry
+
+    def test_unreadable_standings_cost_the_preview_and_nothing_else(
+            self, client, monkeypatch):
+        def boom(league_id, **kwargs):
+            raise RuntimeError("sleeper unreachable")
+
+        monkeypatch.setattr(pt, "fetch_standings", boom)
+
+        resp = client.post('/tournament', json=SETUP)
+
+        # The playoff is created regardless — it just cannot say who is in line.
+        assert resp.status_code == 201
+        assert resp.get_json().get('provisional') in (None, {})
+
+    def test_a_partial_read_gives_no_provisional_field_at_all(
+            self, client, monkeypatch):
+        # Half a field would read as though a league had no qualifiers.
+        def only_one(league_id, **kwargs):
+            if league_id == 'L1':
+                return TWO_LEAGUES['L1']
+            raise RuntimeError("unreachable")
+
+        monkeypatch.setattr(pt, "fetch_standings", only_one)
+        body = client.post('/tournament', json=SETUP).get_json()
+        assert body.get('provisional') in (None, {})
+
+    def test_the_listing_reports_it(self, client):
+        body = client.post('/tournament', json=SETUP).get_json()
+        row = next(r for r in client.get('/tournament/list').get_json()['tournaments']
+                   if r['id'] == body['id'])
+        assert row['provisional_count'] == 8
+        assert row['provisional_as_of_week'] == 12
+
+    def test_the_listing_says_nothing_for_a_playoff_without_one(self, client):
+        entry = a_playoff()
+        entry.pop('provisional', None)
+        row = client.get('/tournament/list').get_json()['tournaments'][0]
+        assert row['provisional_count'] == 0
+        assert row['provisional_as_of_week'] is None
+
+    def test_an_organiser_can_refresh_it_by_hand(self, client, at_week):
+        entry = a_playoff()
+        entry.pop('provisional', None)
+        at_week(13)
+
+        body = admin_post(client, '/admin/tournament/T1/advance').get_json()
+
+        # Advance on a waiting playoff is how you refresh the provisional field
+        # rather than doing nothing at all.
+        assert body['did'], "it says what it did"
+        assert len(pt.provisional_field(entry)) == 8

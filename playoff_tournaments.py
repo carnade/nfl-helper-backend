@@ -409,18 +409,17 @@ def fetch_team_points(league_id, week, timeout=10):
 # Both take data already fetched, so a test can drive a whole four-week playoff
 # through them without touching the network.
 
-def resolve_field(entry, standings_by_league):
+def select_field(entry, standings_by_league):
     """
-    Decide who is in, and move the playoff from scheduled to running.
+    Who would qualify from these standings, seeded, best first.
 
-    Called once, when the start week arrives — not at creation. The standings
-    passed in are those through the week before the playoff starts, which is
-    the whole reason this is deferred: a field picked in week 12 for a week-15
-    playoff is picked on two weeks of results that do not count.
+    Pure selection and nothing else — no status, no storing. Shared by
+    resolve_field(), which settles the real field when the start week arrives,
+    and preview_field(), which shows how it stands meanwhile. One function so
+    the preview cannot drift from the thing it is previewing: a provisional
+    field picked by different rules would be worse than none.
 
-    Returns a note for the log. Raises ValueError if the field would be empty,
-    which leaves the playoff scheduled so the next pass can retry rather than
-    starting a competition with nobody in it.
+    Raises ValueError if nothing qualified.
     """
     mode = (entry.get('qualify') or {}).get('mode')
     count = int((entry.get('qualify') or {}).get('count') or 0)
@@ -460,12 +459,70 @@ def resolve_field(entry, standings_by_league):
     qualified.sort(key=lambda p: -p['qualifying_points'])
     for seed, participant in enumerate(qualified, start=1):
         participant['seed'] = seed
+    return qualified
+
+
+def resolve_field(entry, standings_by_league):
+    """
+    Decide who is in, and move the playoff from scheduled to running.
+
+    Called once, when the start week arrives — not at creation. The standings
+    passed in are those through the week before the playoff starts, which is
+    the whole reason this is deferred: a field picked in week 12 for a week-15
+    playoff is picked on two weeks of results that do not count.
+
+    Returns a note for the log. Raises ValueError if the field would be empty,
+    which leaves the playoff scheduled so the next pass can retry rather than
+    starting a competition with nobody in it.
+    """
+    qualified = select_field(entry, standings_by_league)
 
     entry['participants'] = qualified
     entry['status'] = 'running'
     entry['field_resolved_at'] = datetime.datetime.now().isoformat()
+    # The provisional field has been overtaken by the real one. Keeping both
+    # would leave two answers to "who is in it" on the same page.
+    entry.pop('provisional', None)
+
+    mode = (entry.get('qualify') or {}).get('mode')
+    count = (entry.get('qualify') or {}).get('count')
     return (f"field of {len(qualified)} settled for '{entry.get('name')}' "
             f"({mode}, top {count})")
+
+
+def preview_field(entry, standings_by_league, as_of_week=None):
+    """
+    How the field stands now, for a playoff that has not started.
+
+    A playoff set up in week 12 for week 15 has nobody in it, which is correct
+    but unhelpful: the interesting question in the meantime is who *would* get
+    in. This answers it from today's standings and stores it as `provisional`,
+    plainly separate from `participants` so nothing downstream can mistake one
+    for the other.
+
+    Refreshed whenever the weekly pass runs, which is the right cadence rather
+    than a limitation: standings only move when games are played, and the pass
+    runs Wednesday, after a week has finished and before the next has begun. So
+    a provisional field always reads "as things stand after week N" rather than
+    flickering while a Sunday is in progress.
+
+    Returns a note for the log, or raises ValueError if nothing qualified.
+    """
+    qualified = select_field(entry, standings_by_league)
+    entry['provisional'] = {
+        'teams': qualified,
+        'computed_at': datetime.datetime.now().isoformat(timespec='seconds'),
+        'as_of_week': int(as_of_week) if as_of_week is not None else None,
+    }
+    return (f"provisional field of {len(qualified)} for "
+            f"'{entry.get('name')}' (starts week {entry.get('start_week')})")
+
+
+def provisional_field(entry):
+    """The stored provisional field's teams, or an empty list."""
+    provisional = entry.get('provisional') or {}
+    teams = provisional.get('teams')
+    return teams if isinstance(teams, list) else []
 
 
 def _participant(team, standings, position):
