@@ -2890,7 +2890,16 @@ def get_bestball_players():
         for pid in player_ids if pid in filtered_players
     }
 
-    players_data = [{"id": pid, "name": f"{player.get('first_name')} {player.get('last_name')}", "position": player.get("position")} for pid, player in players_info.items()]
+    # `team` as well as the name and position. Without it a caller holding a
+    # list of player ids cannot tell which NFL game a player is in, and so
+    # cannot tell whether they have played yet — which is what the playoff
+    # results page needs to count how much of a roster is still to come.
+    # filtered_players has carried it all along; only this projection left it out.
+    players_data = [{"id": pid,
+                     "name": f"{player.get('first_name')} {player.get('last_name')}",
+                     "position": player.get("position"),
+                     "team": player.get("team")}
+                    for pid, player in players_info.items()]
 
     return jsonify({"players": players_data})
 
