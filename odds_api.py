@@ -1016,6 +1016,8 @@ def snapshot_current_props() -> tuple[int, int]:
     we saw before the game — the one you could actually have bet. The line first
     observed is preserved separately so line movement stays visible.
     """
+
+    ensure_props_history()
     now = datetime.datetime.utcnow()
     added = updated = 0
 
@@ -1073,6 +1075,100 @@ def snapshot_current_props() -> tuple[int, int]:
     return added, updated
 
 
+# How much prop history to keep. Every snapshot is a line we froze before a
+# game so the call could be graded afterwards; once a game is a fortnight past,
+# it has been graded and read.
+#
+# Measured, after it took the instance down: 6,763 snapshots had accumulated
+# across weeks 1-13, 4.25 MB of JSON. Parsing that at the end of a boot — where
+# RSS already sat at 307 MB of 512 after the player fetch, the DFS scrape and
+# nflverse — exited the process with code 9, repeatedly, so every restart
+# crash-looped in the same place. Two weeks keeps 1,437 of those snapshots and
+# 0.90 MB, which parses without drama.
+PROPS_HISTORY_KEEP_DAYS = 14
+
+# Loading the history is deferred to whoever first needs it, rather than done at
+# boot. Nothing in initialisation reads it, so the old arrangement paid its
+# whole cost at the worst possible moment for no benefit.
+_props_history_loader = None
+_props_history_loaded = False
+
+
+def set_props_history_loader(load):
+    """Register how to load the prop history. Called once, by the app."""
+    global _props_history_loader
+    _props_history_loader = load
+
+
+def ensure_props_history():
+    """
+    Load the prop history if it has not been loaded yet.
+
+    Guarded at the top of both functions that read it, so every caller — the
+    snapshot job, the admin snapshot route and /odds/prop-results in the odds
+    blueprint — is covered without any of them having to remember.
+
+    One attempt per process, deliberately. A load that fails leaves the history
+    empty, which degrades grading to "nothing recorded"; retrying on every
+    request would mean repeating whatever went wrong, and what went wrong last
+    time was running out of memory.
+    """
+    global _props_history_loaded
+    if _props_history_loaded:
+        return
+    _props_history_loaded = True
+    if _props_history_loader is None:
+        return
+    try:
+        _props_history_loader()
+    except Exception as e:
+        logger.warning("odds: could not load the prop history: %s", e)
+
+
+def _snapshot_moment(snap):
+    """When a snapshot's game kicked off, for deciding whether to keep it."""
+    for field in ("commence_time", "snapshotted_at"):
+        raw = (snap or {}).get(field)
+        if not raw:
+            continue
+        try:
+            return datetime.datetime.fromisoformat(
+                str(raw).replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def prune_props_history(days=None):
+    """
+    Drop snapshots older than the keep window. Returns how many went.
+
+    A snapshot whose moment cannot be read at all is dropped too: grading
+    resolves a snapshot's week from its commence time, so one without a
+    readable date can never be graded and would otherwise accumulate for ever.
+
+    Future games are kept — their commence time is ahead of the cutoff, which
+    is the whole reason the comparison is on kickoff rather than on when the
+    snapshot was taken.
+    """
+    days = PROPS_HISTORY_KEEP_DAYS if days is None else int(days)
+    cutoff = (datetime.datetime.now(datetime.timezone.utc)
+              - datetime.timedelta(days=days))
+
+    doomed = []
+    for key, snap in odds_props_history.items():
+        moment = _snapshot_moment(snap)
+        if moment is None or moment < cutoff:
+            doomed.append(key)
+
+    for key in doomed:
+        del odds_props_history[key]
+    if doomed:
+        logger.info("odds: pruned %d prop snapshots older than %d days (%d kept)",
+                    len(doomed), days, len(odds_props_history))
+    return len(doomed)
+
+
 def grade_props_history() -> list:
     """
     Join snapshotted prop lines with what actually happened, from the nflverse
@@ -1080,6 +1176,8 @@ def grade_props_history() -> list:
     back with result=None rather than being dropped.
     """
     import nflverse_stats as ns
+
+    ensure_props_history()
 
     graded = []
     for snap in odds_props_history.values():

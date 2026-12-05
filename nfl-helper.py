@@ -757,11 +757,34 @@ def load_odds_history():
 
 
 def save_props_history():
+    # Prune before writing, so the stored row shrinks rather than only the copy
+    # in memory. Left unpruned it reached 6,763 snapshots and 4.25 MB, and
+    # parsing that at the end of a boot exited the process with code 9.
+    odds_api.prune_props_history()
     _save_store('props_history', odds_api.odds_props_history)
 
 
 def load_props_history():
+    """
+    Read the prop history and immediately drop what is past the keep window.
+
+    Pruning straight after the parse matters as much as pruning on save: the
+    parse is the expensive moment, and holding five weeks of graded snapshots
+    for the rest of the process's life is what the memory ceiling could not
+    afford.
+    """
     _load_store('props_history', odds_api.odds_props_history)
+    removed = odds_api.prune_props_history()
+    print(f"{datetime.datetime.now()} - Prop history: "
+          f"{len(odds_api.odds_props_history)} snapshots kept"
+          f"{f', {removed} pruned' if removed else ''}")
+    if removed:
+        # Write the smaller set back, so the next boot reads the smaller row.
+        _save_store('props_history', odds_api.odds_props_history)
+
+
+# Loaded on first use rather than at boot — see odds_api.ensure_props_history().
+odds_api.set_props_history_loader(load_props_history)
 
 
 def save_odds_cache():
@@ -7134,10 +7157,12 @@ def initialize_data_in_background():
                       f"{odds_api.cache_age_hours():.1f}h old, skipping startup refresh "
                       f"(threshold {odds_api.STARTUP_REFRESH_MAX_AGE_HOURS}h)")
             load_odds_history()
-            load_props_history()
-            # The last two parse several MB of JSON each to keep a fraction of
-            # it, at the point in the boot where RSS is already at its highest —
-            # which is exactly where the instance was killed.
+            # The prop history is deliberately *not* loaded here. It parses
+            # several MB to keep a fraction of it, at the point in the boot
+            # where RSS is already at its highest — and on 5 December that
+            # exited the process with code 9 on every restart, crash-looping.
+            # Nothing in initialisation reads it, so it is loaded on first use
+            # instead: see odds_api.ensure_props_history().
             release_free_memory()
 
             print(f"{datetime.datetime.now()} - Background data initialization completed! "
