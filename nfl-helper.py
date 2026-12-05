@@ -757,11 +757,34 @@ def load_odds_history():
 
 
 def save_props_history():
+    # Prune before writing, so the stored row shrinks rather than only the copy
+    # in memory. Left unpruned it reached 6,763 snapshots and 4.25 MB, and
+    # parsing that at the end of a boot exited the process with code 9.
+    odds_api.prune_props_history()
     _save_store('props_history', odds_api.odds_props_history)
 
 
 def load_props_history():
+    """
+    Read the prop history and immediately drop what is past the keep window.
+
+    Pruning straight after the parse matters as much as pruning on save: the
+    parse is the expensive moment, and holding five weeks of graded snapshots
+    for the rest of the process's life is what the memory ceiling could not
+    afford.
+    """
     _load_store('props_history', odds_api.odds_props_history)
+    removed = odds_api.prune_props_history()
+    print(f"{datetime.datetime.now()} - Prop history: "
+          f"{len(odds_api.odds_props_history)} snapshots kept"
+          f"{f', {removed} pruned' if removed else ''}")
+    if removed:
+        # Write the smaller set back, so the next boot reads the smaller row.
+        _save_store('props_history', odds_api.odds_props_history)
+
+
+# Loaded on first use rather than at boot — see odds_api.ensure_props_history().
+odds_api.set_props_history_loader(load_props_history)
 
 
 def save_odds_cache():
@@ -1108,6 +1131,101 @@ def update_fantasy_points_data():
         
     except Exception as e:
         print(f"Error updating fantasy points data: {e}")
+
+
+# The distilled nflverse state, as the app actually reads it: eight structures
+# totalling 4.3 MB of JSON, against a refresh that peaks ~169 MB above the
+# import to produce them.
+NFLVERSE_CACHE_KEYS = (
+    'nflverse_player_stats', 'nflverse_player_advanced', 'nflverse_team_stats',
+    'nflverse_schedule', 'nflverse_games', 'nflverse_schedule_season',
+    'nflverse_current_season', 'nflverse_last_updated',
+    'nflverse_last_season_records_season',
+)
+
+# Past this, a loaded cache is served but a refresh is queued behind it. The
+# scheduled refreshes are Monday, Tuesday and Friday, so the widest legitimate
+# gap between them is three days; four allows for one being missed.
+NFLVERSE_CACHE_MAX_AGE_HOURS = 96
+
+# Far enough after the boot that initialisation's own transients have been
+# released, so the refresh's peak does not land on top of them — which is the
+# whole reason for deferring it rather than doing it inline.
+NFLVERSE_REFRESH_DELAY_MINUTES = 5
+
+
+def save_nflverse_cache():
+    """Store what the last refresh distilled, so a boot need not recompute it."""
+    payload = {key: getattr(nflverse_stats, key, None)
+               for key in NFLVERSE_CACHE_KEYS}
+    payload['saved_at'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    _save_store('nflverse_cache', payload)
+
+
+def load_nflverse_cache():
+    """
+    Restore the distilled nflverse state. Returns its age in hours, or None.
+
+    None means there is nothing usable to serve and a refresh has to run inline.
+    Any age at all means the app can answer immediately, however stale, which is
+    the point: a refresh costs ~169 MB of transient DataFrames above the import,
+    and on 5 December an initialisation that ran out of memory crash-looped the
+    instance because the whole boot was one long allocation.
+    """
+    stored = {}
+    try:
+        _load_store('nflverse_cache', stored)
+    except Exception as e:
+        print(f"{datetime.datetime.now()} - Could not read the nflverse cache: {e}")
+        return None
+
+    # player_stats is the one everything else is read alongside; a cache without
+    # it is not worth serving.
+    if not (stored or {}).get('nflverse_player_stats'):
+        return None
+
+    for key in NFLVERSE_CACHE_KEYS:
+        if key in stored:
+            setattr(nflverse_stats, key, stored[key])
+
+    age = None
+    try:
+        saved = datetime.datetime.fromisoformat(stored['saved_at'])
+        if saved.tzinfo is None:
+            saved = saved.replace(tzinfo=datetime.timezone.utc)
+        age = (datetime.datetime.now(datetime.timezone.utc)
+               - saved).total_seconds() / 3600
+    except (KeyError, TypeError, ValueError):
+        # Readable state with an unreadable date: serve it, and treat it as old
+        # enough to want refreshing.
+        age = NFLVERSE_CACHE_MAX_AGE_HOURS + 1
+
+    print(f"{datetime.datetime.now()} - Restored nflverse cache: "
+          f"{len(nflverse_stats.nflverse_player_stats)} players, "
+          f"{len(getattr(nflverse_stats, 'nflverse_team_stats', {}) or {})} teams, "
+          f"{age:.1f}h old")
+    return age
+
+
+def schedule_nflverse_refresh(reason):
+    """
+    Queue a refresh a few minutes out rather than running it now.
+
+    Deferring is the entire saving. Run inline during initialisation, the
+    refresh's peak lands on top of everything the boot has already allocated;
+    five minutes later the boot's transients have gone back to the OS and the
+    same work has the room it needs.
+    """
+    run_at = (datetime.datetime.now()
+              + datetime.timedelta(minutes=NFLVERSE_REFRESH_DELAY_MINUTES))
+    scheduler.add_job(
+        func=_refresh_nflverse_and_release,
+        trigger=DateTrigger(run_date=run_at),
+        id='nflverse_deferred_refresh',
+        replace_existing=True,
+    )
+    print(f"{datetime.datetime.now()} - nflverse refresh queued for "
+          f"{run_at:%H:%M} ({reason})")
 
 
 def _schedule_dfs_retry(reason):
@@ -2804,6 +2922,14 @@ def _refresh_nflverse_and_release():
     RSS up for the life of the process.
     """
     refresh_nflverse_data()
+    # Keep the stored copy current, so the next boot serves this rather than
+    # recomputing it. Saved before the trim because the payload is built from
+    # the dicts that have just been assigned, not from anything transient.
+    try:
+        save_nflverse_cache()
+    except Exception as e:
+        print(f"{datetime.datetime.now()} - Refreshed nflverse but could not "
+              f"store it: {e}")
     release_free_memory()
 
 
@@ -7100,8 +7226,20 @@ def initialize_data_in_background():
             # Return the heap used by the KTC and DFS scraping before the most
             # memory-intensive step, rather than making it grow RSS further.
             release_free_memory()
+            # Serve what the last refresh distilled rather than recomputing it.
+            # The refresh peaks ~169 MB above the import to produce 4.3 MB of
+            # dicts, and doing that here makes the boot one long allocation —
+            # which is how the instance came to crash-loop on 5 December.
             print(f"{datetime.datetime.now()} - Loading nflverse stats data...")
-            refresh_nflverse_data()
+            cache_age = load_nflverse_cache()
+            if cache_age is None:
+                # Nothing to serve, so there is no choice but to build it now.
+                print(f"{datetime.datetime.now()} - No nflverse cache; "
+                      f"refreshing inline.")
+                refresh_nflverse_data()
+                save_nflverse_cache()
+            elif cache_age > NFLVERSE_CACHE_MAX_AGE_HOURS:
+                schedule_nflverse_refresh(f"cache {cache_age:.0f}h old")
 
             # The DFS scrape ran a step ago, before any of this was loaded, so
             # whatever it could not time is timed now. Cheap, and it is the
@@ -7134,10 +7272,12 @@ def initialize_data_in_background():
                       f"{odds_api.cache_age_hours():.1f}h old, skipping startup refresh "
                       f"(threshold {odds_api.STARTUP_REFRESH_MAX_AGE_HOURS}h)")
             load_odds_history()
-            load_props_history()
-            # The last two parse several MB of JSON each to keep a fraction of
-            # it, at the point in the boot where RSS is already at its highest —
-            # which is exactly where the instance was killed.
+            # The prop history is deliberately *not* loaded here. It parses
+            # several MB to keep a fraction of it, at the point in the boot
+            # where RSS is already at its highest — and on 5 December that
+            # exited the process with code 9 on every restart, crash-looping.
+            # Nothing in initialisation reads it, so it is loaded on first use
+            # instead: see odds_api.ensure_props_history().
             release_free_memory()
 
             print(f"{datetime.datetime.now()} - Background data initialization completed! "
