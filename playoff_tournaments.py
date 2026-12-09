@@ -584,7 +584,7 @@ def bubble_teams(entry, standings_by_league, qualified):
     return bubble
 
 
-def field_movement(previous, qualified, since_week):
+def field_movement(previous, qualified, since_week, points_now=None):
     """
     What changed since the last provisional field: who came in, who fell out.
 
@@ -595,21 +595,50 @@ def field_movement(previous, qualified, since_week):
     Matched on participant_key, so one owner's two teams move independently:
     the whole point of a playoff across leagues someone is in is that their
     BB60-1 side can climb in while their BB60-4 side drops out.
+
+    `points_now` maps a key to that team's season points as they stand, and is
+    what keeps a dropped team's figure honest. A team that came in is read from
+    the new selection and so is current by construction; a team that fell out
+    is, by definition, not in the new selection, so its only copy is the one
+    from last week — and showing last week's total beside this week's is how
+    a team read 1382.0 in the out list and 1448.8 in the chasing list on the
+    same page.
     """
     if not previous:
         return None
 
     was = {participant_key(t): t for t in previous}
     now = {participant_key(t): t for t in qualified}
+    points_now = points_now or {}
 
     came_in = [now[key] for key in now if key not in was]
-    fell_out = [was[key] for key in was if key not in now]
+
+    fell_out = []
+    for key in was:
+        if key in now:
+            continue
+        row = dict(was[key])
+        if key in points_now:
+            row['qualifying_points'] = points_now[key]
+        fell_out.append(row)
+
     if not came_in and not fell_out:
         return {'since_week': since_week, 'in': [], 'out': []}
 
     came_in.sort(key=lambda t: _as_int(t.get('seed'), 10 ** 6))
     fell_out.sort(key=lambda t: -_as_float(t.get('qualifying_points')))
     return {'since_week': since_week, 'in': came_in, 'out': fell_out}
+
+
+def season_points_by_key(standings_by_league):
+    """Every team's season points as they stand, keyed as a participant is."""
+    points = {}
+    for standings in (standings_by_league or {}).values():
+        if not standings:
+            continue
+        for team in standings.get('teams') or []:
+            points[f"{standings['league_id']}:{team['owner_id']}"] = team['points']
+    return points
 
 
 def preview_field(entry, standings_by_league, as_of_week=None):
@@ -635,7 +664,8 @@ def preview_field(entry, standings_by_league, as_of_week=None):
     previous_week = (entry.get('provisional') or {}).get('as_of_week')
 
     qualified = select_field(entry, standings_by_league)
-    movement = field_movement(previous, qualified, previous_week)
+    movement = field_movement(previous, qualified, previous_week,
+                              season_points_by_key(standings_by_league))
 
     entry['provisional'] = {
         'teams': qualified,
