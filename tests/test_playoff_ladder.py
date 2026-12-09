@@ -924,3 +924,109 @@ class TestTheChasers:
     def test_the_threshold_is_one_number_in_one_place(self):
         # So it can be retuned without hunting through the selection logic.
         assert pt.BUBBLE_WITHIN_POINTS == 60.0
+
+
+class TestADroppedTeamsFigureIsCurrent:
+    """
+    A team that fell out is read from last week's selection, because by
+    definition it is not in this week's — so without help its season total is
+    last week's. On the live BB72 playoff that put a team at 1382.0 in the out
+    list and 1448.8 in the chasing list, on the same page.
+    """
+
+    def setup_entry(self):
+        entry, error = pt.validate_setup(a_setup())
+        assert error is None, error
+        return entry
+
+    def moved_standings(self):
+        """erik overhauls dina for Alpha's last place, and both score since."""
+        return {
+            'L1': standings('L1', 'Alpha', [
+                ('a1', 'anna', 1600.0), ('a2', 'bjorn', 1500.0),
+                ('a3', 'carl', 1400.0),
+                ('a5', 'erik', 1350.0),      # in, on 1350
+                ('a4', 'dina', 1300.0),      # out, and now on 1300
+            ]),
+            'L2': THREE_LEAGUES['L2'],
+            'L3': THREE_LEAGUES['L3'],
+        }
+
+    def test_the_dropped_team_shows_what_it_has_now(self):
+        entry = self.setup_entry()
+        pt.preview_field(entry, THREE_LEAGUES, as_of_week=12)
+        # dina qualified last week on 1200.
+        was = {p['playername']: p['qualifying_points']
+               for p in pt.provisional_field(entry)}
+        assert was['dina'] == pytest.approx(1200.0)
+
+        pt.preview_field(entry, self.moved_standings(), as_of_week=13)
+
+        out = {t['playername']: t['qualifying_points']
+               for t in entry['provisional']['changes']['out']}
+        # Not the 1200 she qualified on: the 1300 she has now.
+        assert out['dina'] == pytest.approx(1300.0)
+
+    def test_the_figure_matches_the_chasing_list_for_the_same_team(self):
+        # The two lists are on one page and must agree about a team.
+        entry = self.setup_entry()
+        pt.preview_field(entry, THREE_LEAGUES, as_of_week=12)
+        pt.preview_field(entry, self.moved_standings(), as_of_week=13)
+
+        out = {t['playername']: t['qualifying_points']
+               for t in entry['provisional']['changes']['out']}
+        chasing = {b['playername']: b['qualifying_points']
+                   for b in entry['provisional']['bubble']}
+        assert out['dina'] == chasing['dina']
+
+    def test_a_team_that_came_in_was_already_current(self):
+        entry = self.setup_entry()
+        pt.preview_field(entry, THREE_LEAGUES, as_of_week=12)
+        pt.preview_field(entry, self.moved_standings(), as_of_week=13)
+
+        came = {t['playername']: t['qualifying_points']
+                for t in entry['provisional']['changes']['in']}
+        assert came['erik'] == pytest.approx(1350.0)
+
+    def test_a_team_that_left_the_league_keeps_its_last_known_figure(self):
+        # Nothing current to put there, and dropping the row would lose the
+        # fact that they went out at all.
+        entry = self.setup_entry()
+        pt.preview_field(entry, THREE_LEAGUES, as_of_week=12)
+
+        gone = dict(self.moved_standings())
+        gone['L1'] = standings('L1', 'Alpha', [
+            ('a1', 'anna', 1600.0), ('a2', 'bjorn', 1500.0),
+            ('a3', 'carl', 1400.0), ('a5', 'erik', 1350.0),
+        ])
+        pt.preview_field(entry, gone, as_of_week=13)
+
+        out = {t['playername']: t['qualifying_points']
+               for t in entry['provisional']['changes']['out']}
+        assert out['dina'] == pytest.approx(1200.0)
+
+    def test_it_does_not_edit_the_stored_previous_field(self):
+        # The row is copied before its figure is refreshed; mutating the old
+        # selection would rewrite history rather than report it.
+        previous = [{'league': 'L1', 'playerid': 'a4', 'playername': 'dina',
+                     'qualifying_points': 1200.0}]
+        pt.field_movement(previous, [], 12, {'L1:a4': 1300.0})
+        assert previous[0]['qualifying_points'] == pytest.approx(1200.0)
+
+    def test_without_current_points_it_behaves_as_before(self):
+        previous = [{'league': 'L1', 'playerid': 'a4', 'playername': 'dina',
+                     'qualifying_points': 1200.0}]
+        changes = pt.field_movement(previous, [], 12)
+        assert changes['out'][0]['qualifying_points'] == pytest.approx(1200.0)
+
+
+class TestSeasonPointsByKey:
+    def test_it_keys_every_team_the_way_a_participant_is_keyed(self):
+        points = pt.season_points_by_key(THREE_LEAGUES)
+        assert points['L1:a1'] == pytest.approx(1500.0)
+        assert points['L3:c5'] == pytest.approx(1025.0)
+        assert len(points) == 15
+
+    def test_it_copes_with_a_league_that_returned_nothing(self):
+        assert pt.season_points_by_key({'L1': None}) == {}
+        assert pt.season_points_by_key(None) == {}
