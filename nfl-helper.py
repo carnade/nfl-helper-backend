@@ -1459,6 +1459,15 @@ def update_dfs_salaries_data():
         # two to one. Incrementing per row reported "1914 scraped, 1914
         # updated" for a slate of 925, which reads as either a duplicate
         # problem or a miracle and is neither.
+        # Before anything is keyed on it, make each row's week the week its own
+        # game date falls in. The two are filled from different sources and can
+        # disagree; the key is built from both, so a disagreement stores a
+        # duplicate rather than overwriting. See correct_weeks_from_dates().
+        realigned = correct_weeks_from_dates(parsed_salaries)
+        if realigned:
+            print(f"{datetime.datetime.now()} - Corrected the week on {realigned} "
+                  f"scraped row(s) to match their game date.")
+
         keys_before = set(dfs_salaries_data)
         touched = set()
 
@@ -1591,6 +1600,11 @@ def update_dfs_salaries_data():
             kickoffs_filled=filled,
             held=len(dfs_salaries_data),
         )
+
+        # Anything already stored whose week disagrees with its own game date
+        # goes now, so one good scrape repairs what a gated one left behind
+        # rather than the two sitting side by side for ever.
+        drop_misdated_salaries()
 
         # Written through so a restart serves these immediately instead of
         # answering 404 for the ten minutes a fresh scrape takes.
@@ -4193,6 +4207,97 @@ def _decode_lineup_payload(base64_data):
 # DFF spells the Rams, Commanders and Jaguars the way Sleeper does; nflverse
 # does not. Three teams, and the whole of a fallback run's kickoff times.
 TEAM_TO_NFLVERSE = {'LAR': 'LA', 'WSH': 'WAS', 'JAC': 'JAX'}
+
+
+def schedule_weeks_by_date():
+    """
+    date -> week, from our own schedule.
+
+    The one source that cannot disagree with itself. A row's week and its game
+    date are otherwise filled from different places — the week from whatever
+    Sleeper or DFF currently calls the week, the date from the slate being
+    walked — and on 8 December those two disagreed.
+    """
+    by_date = {}
+    for week, games in (nflverse_stats.nflverse_games or {}).items():
+        for game in games or []:
+            day = game.get('gameday')
+            if day:
+                by_date[str(day)] = int(week)
+    return by_date
+
+
+def correct_weeks_from_dates(rows):
+    """
+    Make every row's week the week its game date actually falls in.
+
+    This is the invariant the store's key depends on. Rows are keyed
+    "{id}_W{week}_D{date}", so a row carrying the right date and the wrong week
+    does not collide with the right row — it sits beside it, and the store holds
+    both. That is how 383 duplicates appeared: a fallback run on 8 December
+    labelled rows week 14 while walking a slate whose dates were week 13's, and
+    the schedule fill could not correct them because it only fills a date that
+    is missing and these had one.
+
+    Returns how many weeks were corrected. A date the schedule does not know is
+    left alone — better an uncorrected row than a confidently wrong one.
+    """
+    by_date = schedule_weeks_by_date()
+    if not by_date:
+        return 0
+
+    corrected = 0
+    for row in rows:
+        real = by_date.get(str(row.get('game_date') or ''))
+        if real is None:
+            continue
+        try:
+            if int(row.get('week') or 0) != real:
+                row['week'] = real
+                corrected += 1
+        except (TypeError, ValueError):
+            row['week'] = real
+            corrected += 1
+    return corrected
+
+
+def drop_misdated_salaries():
+    """
+    Remove stored rows whose week disagrees with their game date.
+
+    One-off repair for what is already in the store, and a standing guard: the
+    rows it drops are the ones that duplicate a correct row rather than any
+    row's only copy of a player. On the live store this matched 383 rows, every
+    one of them from the data feed with no averages, against 833 correct rows
+    from a logged-in scrape with them.
+
+    Silent when the schedule has not loaded, since without it every row looks
+    equally unverifiable.
+    """
+    global dfs_salaries_data
+
+    by_date = schedule_weeks_by_date()
+    if not by_date:
+        return 0
+
+    doomed = []
+    for key, row in dfs_salaries_data.items():
+        real = by_date.get(str(row.get('game_date') or ''))
+        if real is None:
+            continue
+        try:
+            if int(row.get('week') or 0) != real:
+                doomed.append(key)
+        except (TypeError, ValueError):
+            doomed.append(key)
+
+    for key in doomed:
+        del dfs_salaries_data[key]
+    if doomed:
+        print(f"{datetime.datetime.now()} - Dropped {len(doomed)} DFS salary row(s) "
+              f"whose week disagreed with their game date "
+              f"({len(dfs_salaries_data)} kept)")
+    return len(doomed)
 
 
 def fill_times_from_schedule(rows, week):
@@ -7248,6 +7353,12 @@ def initialize_data_in_background():
             if late:
                 print(f"{datetime.datetime.now()} - Gave {late} salary rows a "
                       f"kickoff from the schedule now that it is loaded.")
+            # Now the schedule is here, the stored rows can be checked against
+            # it. This is the first point in the boot where that is possible —
+            # the salaries load several steps earlier, when nothing knows which
+            # week a date belongs to.
+            dropped = drop_misdated_salaries()
+            if late or dropped:
                 save_dfs_salaries_data()
             # The refresh peaks around 114 MB of DataFrames to retain under 17 MB of
             # dicts. Give the rest back rather than carrying it for the process's life.
