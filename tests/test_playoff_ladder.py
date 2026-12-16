@@ -317,6 +317,107 @@ class TestSettlingTheField:
         assert by_name['anna']['qualifying_points'] == 1500.0
 
 
+class TestTheFinalCutIsRecorded:
+    """
+    The one reckoning that decides anything used to leave no record of itself.
+
+    Every weekly preview said who had come in and who had dropped out since the
+    last one. Then the field was settled, the provisional was thrown away, and
+    the move that actually put a team in a playoff or left it out was the only
+    one nobody could look up afterwards. On 16 December a team held fourth place
+    in its league for weeks, lost it between week 14 and week 15, and simply
+    vanished from the page.
+    """
+
+    # erik has overtaken dina for the fourth and last place in Alpha.
+    OVERTAKEN = dict(THREE_LEAGUES, L1=standings('L1', 'Alpha', [
+        ('a1', 'anna', 1500.0), ('a2', 'bjorn', 1400.0),
+        ('a3', 'carl', 1300.0), ('a5', 'erik', 1260.0),
+        ('a4', 'dina', 1240.0),
+    ]))
+
+    def previewed_then_settled(self, preview_week=14, settle_week=14,
+                               final=None):
+        entry, _ = pt.validate_setup(a_setup())
+        pt.preview_field(entry, THREE_LEAGUES, preview_week)
+        pt.resolve_field(entry, final or self.OVERTAKEN, settle_week)
+        return entry
+
+    def test_the_team_that_lost_its_place_is_still_named(self):
+        entry = self.previewed_then_settled()
+
+        cut = entry['final_cut']
+        assert [t['playername'] for t in cut['out']] == ['dina']
+        assert [t['playername'] for t in cut['in']] == ['erik']
+        # And the points it is shown with are the ones it finished on, not the
+        # ones it was provisionally in with.
+        assert cut['out'][0]['qualifying_points'] == 1240.0
+
+    def test_it_says_which_weeks_it_is_talking_about(self):
+        # Two different questions: what it is compared against, and which
+        # standings settled it. A field settled on week 14 and compared with the
+        # week 13 selection is a different claim from one compared with week 14.
+        entry = self.previewed_then_settled(preview_week=13, settle_week=14)
+
+        assert entry['final_cut']['since_week'] == 13
+        assert entry['final_cut']['as_of_week'] == 14
+
+    def test_it_survives_into_the_running_playoff(self):
+        # The whole point — it is read off the entry long after the provisional
+        # field has gone.
+        entry = self.previewed_then_settled()
+
+        assert entry['status'] == 'running'
+        assert 'provisional' not in entry
+        assert entry['final_cut']['out']
+
+    def test_a_cut_where_nothing_moved_still_says_so(self):
+        # Not the same as no record: "the same teams are in line as last week"
+        # is an answer, and an absent key would read as a playoff too old to
+        # have one.
+        entry = self.previewed_then_settled(final=THREE_LEAGUES)
+
+        assert entry['final_cut']['in'] == []
+        assert entry['final_cut']['out'] == []
+        assert entry['final_cut']['as_of_week'] == 14
+
+    def test_who_just_missed_is_kept_too(self):
+        # Nobody is chasing once the field is fixed, but "missed by twenty
+        # points" is the thing worth remembering about a cut.
+        entry = self.previewed_then_settled()
+
+        missed = {t['playername'] for t in entry['final_cut']['bubble']}
+        assert 'dina' in missed
+        assert all(t['behind'] >= 0 for t in entry['final_cut']['bubble'])
+
+    def test_a_playoff_that_was_never_previewed_records_no_cut(self):
+        # Nothing to compare against, so there is no movement to claim. Saying
+        # "twelve teams came in" would be true of every playoff ever settled.
+        entry, _ = pt.validate_setup(a_setup())
+        pt.resolve_field(entry, THREE_LEAGUES, 14)
+
+        assert 'final_cut' not in entry
+        assert entry['status'] == 'running'
+
+    def test_the_note_says_what_moved(self):
+        entry, _ = pt.validate_setup(a_setup())
+        pt.preview_field(entry, THREE_LEAGUES, 14)
+        note = pt.resolve_field(entry, self.OVERTAKEN, 14)
+
+        assert '1 in and 1 out' in note
+
+    def test_a_failed_settle_leaves_no_half_record(self):
+        entry, _ = pt.validate_setup(a_setup())
+        pt.preview_field(entry, THREE_LEAGUES, 14)
+        with pytest.raises(ValueError):
+            pt.resolve_field(entry, {}, 15)
+
+        assert 'final_cut' not in entry
+        assert entry['status'] == 'scheduled'
+        # And the provisional field it still needs is untouched.
+        assert len(pt.provisional_field(entry)) == 12
+
+
 # ── Playing the weeks ────────────────────────────────────────────────────────
 
 def running_playoff(**overrides):

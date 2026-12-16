@@ -2694,15 +2694,20 @@ def playoff_standings(entry):
     return standings
 
 
-def resolve_one_playoff(entry):
-    """Settle a scheduled playoff's field. Returns a note, or None if it could not."""
+def resolve_one_playoff(entry, as_of_week=None):
+    """
+    Settle a scheduled playoff's field. Returns a note, or None if it could not.
+
+    `as_of_week` is the last week the standings include, recorded with the field
+    so the results page can say which week settled it long after the fact.
+    """
     standings = playoff_standings(entry)
     if standings is None:
         print(f"{datetime.datetime.now()} - Not settling '{entry.get('name')}' yet")
         return None
 
     try:
-        return playoff_tournaments.resolve_field(entry, standings)
+        return playoff_tournaments.resolve_field(entry, standings, as_of_week)
     except ValueError as e:
         print(f"{datetime.datetime.now()} - Not settling '{entry.get('name')}': {e}")
         return None
@@ -2792,7 +2797,11 @@ def _advance_one_playoff(entry, league_week, season_type):
         # `>=` rather than `==`: a pass missed in the start week must still
         # settle the field rather than leave the playoff scheduled forever.
         if league_week >= int(entry['start_week']):
-            note = resolve_one_playoff(entry)
+            # The standings run through the week before the one Sleeper is on:
+            # the pass runs after a week has finished and before the next is
+            # played. On the Wednesday of week 15 that is week 14, which is the
+            # week whose last Sunday decided the field.
+            note = resolve_one_playoff(entry, league_week - 1)
             if note:
                 notes.append(note)
             else:
