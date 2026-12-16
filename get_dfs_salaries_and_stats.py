@@ -1106,17 +1106,29 @@ class DFFSalariesScraper:
                     if showdown_info:
                         break
                 
-                # If still no game_date found, use the date the player was scraped from as fallback
-                # This ensures every player gets a game_date
+                # No fixture of this player's own, and no showdown that names
+                # his game. The date of the slate page he was read from is NOT
+                # an answer: a main slate spans the week — "Thu-Mon" carries all
+                # sixteen games — and this loop walks it once per date in it, so
+                # the same player is read on Thursday's page, Saturday's and
+                # Sunday's alike. Stamping each copy with the page's date gave
+                # one player three different game dates and three store keys,
+                # and dated a Sunday game Thursday on a page that locks a lineup
+                # at kickoff. The feed carries no date at all (see
+                # _parse_feed_row), so a gated run hits this for every row.
+                #
+                # Leaving it empty is the honest answer, and the caller has a
+                # better one: fill_times_from_schedule() looks the fixture up by
+                # team in the published NFL schedule. _scraped_from_date stays
+                # on the row as the diagnostic it is.
                 if not game_date:
-                    scraped_from_date = player.get('_scraped_from_date')
-                    if scraped_from_date:
-                        game_date = scraped_from_date
-                        logger.debug(f"Player {player.get('name')} ({team} vs {opponent}) has no start_date, using scraped_from_date: {game_date}")
-                    elif main_slate_dates:
-                        # Last resort: use first date (shouldn't happen often)
-                        game_date = main_slate_dates[0]
-                        logger.debug(f"Player {player.get('name')} ({team} vs {opponent}) has no start_date or scraped_from_date, using fallback: {game_date}")
+                    # Set to None rather than left absent: the caller reads it
+                    # with a default, and an absent key would take that default.
+                    player['game_date'] = None
+                    logger.debug(
+                        f"Player {player.get('name')} ({team} vs {opponent}) has no "
+                        f"fixture on the slate; leaving the date for the schedule"
+                    )
             
             # Update player data with game date and showdown info
             if game_date:
