@@ -476,7 +476,7 @@ def select_field(entry, standings_by_league):
     return qualified
 
 
-def resolve_field(entry, standings_by_league):
+def resolve_field(entry, standings_by_league, as_of_week=None):
     """
     Decide who is in, and move the playoff from scheduled to running.
 
@@ -489,19 +489,53 @@ def resolve_field(entry, standings_by_league):
     which leaves the playoff scheduled so the next pass can retry rather than
     starting a competition with nobody in it.
     """
+    # Read before the provisional goes: this is the one reckoning that decides
+    # anything, and it was the one with no record of itself. The weekly previews
+    # each said who had come in and who had dropped out since the last, and then
+    # the final move — the one that actually put a team in a playoff or left it
+    # out — was the only one nobody could look up afterwards. A team that held
+    # fourth place for three weeks and lost it on the last Sunday simply
+    # vanished from the page.
+    previous = provisional_field(entry)
+    previous_week = (entry.get('provisional') or {}).get('as_of_week')
+
     qualified = select_field(entry, standings_by_league)
 
     entry['participants'] = qualified
     entry['status'] = 'running'
     entry['field_resolved_at'] = datetime.datetime.now().isoformat()
+
+    # With the points as they stand, for the same reason preview_field passes
+    # them: a team that fell out is not in the new selection, so its only copy
+    # is last week's and its total would be a week stale.
+    movement = field_movement(previous, qualified, previous_week,
+                              season_points_by_key(standings_by_league))
+    if movement or previous:
+        entry['final_cut'] = {
+            'since_week': movement['since_week'] if movement else previous_week,
+            # Which standings settled it, which is a different question from
+            # which week it is compared against and both are worth saying.
+            'as_of_week': int(as_of_week) if as_of_week is not None else None,
+            'in': movement['in'] if movement else [],
+            'out': movement['out'] if movement else [],
+            # Who finished just outside, kept for the same reason. Once the
+            # field is fixed nobody is chasing any more, but "missed by four
+            # points" is exactly the thing worth remembering about a cut.
+            'bubble': bubble_teams(entry, standings_by_league, qualified),
+        }
+
     # The provisional field has been overtaken by the real one. Keeping both
     # would leave two answers to "who is in it" on the same page.
     entry.pop('provisional', None)
 
     mode = (entry.get('qualify') or {}).get('mode')
     count = (entry.get('qualify') or {}).get('count')
+    moved = ''
+    if movement and (movement['in'] or movement['out']):
+        moved = (f", {len(movement['in'])} in and {len(movement['out'])} out "
+                 f"since week {movement['since_week']}")
     return (f"field of {len(qualified)} settled for '{entry.get('name')}' "
-            f"({mode}, top {count})")
+            f"({mode}, top {count}){moved}")
 
 
 def bubble_teams(entry, standings_by_league, qualified):
