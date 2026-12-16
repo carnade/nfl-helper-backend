@@ -1331,10 +1331,25 @@ def update_dfs_salaries_data():
                           f"from the schedule rather than week {current_week}.")
                 current_week = from_schedule
                 current_nfl_week = current_week
-        if from_feed and current_week:
+        # Every run, not only a gated one. A page scrape leaves a few rows
+        # without a fixture too, and the scraper no longer invents one from the
+        # date of the slate page it read them off — that page spans the week, so
+        # its date was three days wrong for most of the players on it.
+        if current_week:
             timed = fill_times_from_schedule(parsed_salaries, current_week)
-            print(f"Read {len(parsed_salaries)} players from the slate feed; "
-                  f"gave {timed} of them a kickoff from the schedule.")
+            if from_feed:
+                print(f"Read {len(parsed_salaries)} players from the slate feed; "
+                      f"gave {timed} of them a kickoff from the schedule.")
+            elif timed:
+                print(f"Gave {timed} scraped row(s) a fixture from the schedule.")
+            # A row the schedule cannot place keeps no date, and off the feed it
+            # has no week either. File it under the run's week rather than
+            # week 0, where the page would not look for it and the next run
+            # would delete it as stale. correct_weeks_from_dates() still has
+            # the last word wherever there is a date to go on.
+            for row in parsed_salaries:
+                if not row.get('week'):
+                    row['week'] = current_week
 
         # Clean up old data (keep current week and all future weeks, delete only older weeks)
         keys_to_delete = []
@@ -1380,7 +1395,12 @@ def update_dfs_salaries_data():
             # Use sleeper_id + week + game_date as composite key if sleeper_id is numeric, otherwise use name+team+week+game_date
             # Include game_date to differentiate players who play on different days within the same week (e.g., Sat vs Sun)
             sleeper_id = player.get("sleeper_id")
-            game_date = player.get('game_date', player.get('date', ''))
+            # `game_date` only. `date` is the day the scrape ran — in the live
+            # store it differed from the game date on all 1,298 rows — so
+            # falling back to it would have keyed a dateless row by today and
+            # minted a fresh duplicate of every player every day the schedule
+            # could not place them.
+            game_date = player.get('game_date') or ''
             # `or 0`, for the same reason as the detection loop above: a
             # slate feed row carries week=None, and a default does not cover a
             # key that is present and null.
@@ -1510,6 +1530,7 @@ def update_dfs_salaries_data():
         # goes now, so one good scrape repairs what a gated one left behind
         # rather than the two sitting side by side for ever.
         drop_misdated_salaries()
+        drop_duplicate_player_weeks()
 
         # Written through so a restart serves these immediately instead of
         # answering 404 for the ten minutes a fresh scrape takes.
@@ -4193,6 +4214,95 @@ def drop_misdated_salaries():
     if doomed:
         print(f"{datetime.datetime.now()} - Dropped {len(doomed)} DFS salary row(s) "
               f"whose week disagreed with their game date "
+              f"({len(dfs_salaries_data)} kept)")
+    return len(doomed)
+
+
+def schedule_fixtures_by_team():
+    """(week, team) -> the day that team plays, from our own schedule."""
+    fixtures = {}
+    for week, games in (nflverse_stats.nflverse_games or {}).items():
+        for game in games:
+            day = game.get('gameday')
+            if not day:
+                continue
+            for side in ('home_team', 'away_team'):
+                team = game.get(side)
+                if team:
+                    fixtures[(int(week), str(team))] = day
+    return fixtures
+
+
+def drop_duplicate_player_weeks():
+    """
+    Keep one stored row per player per week.
+
+    A player plays once in a week, so two rows for the same player and the same
+    week are two versions of one row and never two fixtures. The store keys
+    rows "{id}_W{week}_D{date}", so a row with the wrong date does not overwrite
+    the right one — it sits beside it, and both are served.
+
+    That has now happened twice, from unrelated causes: a week that disagreed
+    with its own date (383 rows, 8 December, see correct_weeks_from_dates), and
+    a date taken from the slate page a row was read off rather than from the
+    fixture (161 players holding two or three rows each, 16 December, every one
+    of them from a run whose cookie had lapsed). Each cause was fixed where it
+    arose. This guards the invariant itself, so that the next cause — and the
+    rows already stored by this one — do not need a third repair.
+
+    Of each group it keeps, in order of preference:
+
+      1. the row whose date is the day the schedule gives that team that week,
+      2. a row carrying the rolling averages, which only a logged-in page scrape
+         has, over a feed row that has none,
+      3. a row with a date over one without,
+      4. failing all of those, the lowest key, so the choice is repeatable.
+
+    Returns how many rows were dropped.
+    """
+    global dfs_salaries_data
+
+    fixtures = schedule_fixtures_by_team()
+
+    def week_of(row):
+        try:
+            return int(row.get('week') or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    groups = {}
+    for key, row in dfs_salaries_data.items():
+        week = week_of(row)
+        if not week:
+            # Without a week there is no player-week to be the second row of.
+            continue
+        sleeper_id = str(row.get('sleeper_id') or '')
+        who = sleeper_id if sleeper_id.isdigit() else (row.get('name'), row.get('team'))
+        groups.setdefault((who, week), []).append(key)
+
+    def preference(key):
+        row = dfs_salaries_data[key]
+        team = TEAM_TO_NFLVERSE.get(row.get('team'), row.get('team'))
+        scheduled = fixtures.get((week_of(row), str(team)))
+        return (
+            0 if scheduled and row.get('game_date') == scheduled else 1,
+            0 if row.get('l5_avg') is not None else 1,
+            0 if row.get('game_date') else 1,
+            key,
+        )
+
+    doomed = []
+    for keys in groups.values():
+        if len(keys) < 2:
+            continue
+        keeper = min(keys, key=preference)
+        doomed.extend(k for k in keys if k != keeper)
+
+    for key in doomed:
+        del dfs_salaries_data[key]
+    if doomed:
+        print(f"{datetime.datetime.now()} - Dropped {len(doomed)} duplicate DFS salary "
+              f"row(s) — a player has one game a week "
               f"({len(dfs_salaries_data)} kept)")
     return len(doomed)
 
@@ -7242,7 +7352,7 @@ def initialize_data_in_background():
             # it. This is the first point in the boot where that is possible —
             # the salaries load several steps earlier, when nothing knows which
             # week a date belongs to.
-            dropped = drop_misdated_salaries()
+            dropped = drop_misdated_salaries() + drop_duplicate_player_weeks()
             if late or dropped:
                 save_dfs_salaries_data()
             # The refresh peaks around 114 MB of DataFrames to retain under 17 MB of
