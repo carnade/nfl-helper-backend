@@ -10,10 +10,11 @@ left it out.
 import nfl_helper as nh
 
 
-def a_player(pid, first, last, position, team):
+def a_player(pid, first, last, position, team, fantasy_positions=None):
     nh.filtered_players[pid] = {
         "first_name": first, "last_name": last,
         "position": position, "team": team,
+        "fantasy_positions": fantasy_positions or [position],
     }
 
 
@@ -26,7 +27,7 @@ class TestTheTeamIsReturned:
 
         assert body["players"] == [{
             "id": "7523", "name": "Trevor Lawrence",
-            "position": "QB", "team": "JAX",
+            "position": "QB", "fantasy_positions": ["QB"], "team": "JAX",
         }]
 
     def test_several_players_keep_their_own_teams(self, client):
@@ -67,3 +68,39 @@ class TestTheTeamIsReturned:
         resp = client.post('/getplayers/bestball',
                            json={"playerlist": "not a list"})
         assert resp.status_code == 400
+
+
+class TestTheSlotsAPlayerCanFill:
+    """
+    A best-ball score is the best lineup the roster could field, which means
+    knowing which slots each player is eligible for. `position` alone cannot say:
+    a WR/TE fills a REC_FLEX that "WR" would not admit him to, and the live
+    playoff total would be guessing at points already on the board.
+    """
+
+    def test_fantasy_positions_come_back(self, client):
+        a_player("5", "Taysom", "Hill", "TE", "NO", ["TE", "QB"])
+
+        body = client.post('/getplayers/bestball',
+                           json={"playerlist": ["5"]}).get_json()
+
+        assert body["players"][0]["fantasy_positions"] == ["TE", "QB"]
+
+    def test_the_usual_player_has_the_one(self, client):
+        a_player("6", "Bijan", "Robinson", "RB", "ATL")
+        body = client.post('/getplayers/bestball',
+                           json={"playerlist": ["6"]}).get_json()
+        assert body["players"][0]["fantasy_positions"] == ["RB"]
+
+    def test_a_player_without_them_gets_null_rather_than_a_missing_key(self, client):
+        # Same reason as `team`: a caller cannot tell "none" from "this endpoint
+        # does not say", and here it would fall back to the primary position.
+        nh.filtered_players["7"] = {
+            "first_name": "Odd", "last_name": "Record", "position": "WR", "team": "SF",
+        }
+
+        body = client.post('/getplayers/bestball',
+                           json={"playerlist": ["7"]}).get_json()
+
+        assert body["players"][0]["fantasy_positions"] is None
+        assert "fantasy_positions" in body["players"][0]

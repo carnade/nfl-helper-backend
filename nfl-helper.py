@@ -2953,9 +2953,15 @@ def get_bestball_players():
     # cannot tell whether they have played yet — which is what the playoff
     # results page needs to count how much of a roster is still to come.
     # filtered_players has carried it all along; only this projection left it out.
+    # `fantasy_positions` as well as the primary one. A best-ball score is the
+    # best lineup the roster could field, and working that out means knowing
+    # which slots a player is eligible for — a WR/TE fills a REC_FLEX that his
+    # primary position alone would not admit him to. Without it the live
+    # playoff total has to guess, and a guess here is points on the board.
     players_data = [{"id": pid,
                      "name": f"{player.get('first_name')} {player.get('last_name')}",
                      "position": player.get("position"),
+                     "fantasy_positions": player.get("fantasy_positions"),
                      "team": player.get("team")}
                     for pid, player in players_info.items()]
 
